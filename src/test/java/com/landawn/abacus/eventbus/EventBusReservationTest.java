@@ -360,7 +360,7 @@ public class EventBusReservationTest extends TestBase {
         committed.setAccessible(true);
         final Object pending = reserve.invoke(identifier, "pending", false);
 
-        EventBus.create().post(identifier, "synchronous");
+        EventBus.create().deliver(identifier, "synchronous");
 
         final Object synchronous = current.get(identifier);
         assertTrue(committed.getBoolean(synchronous), "a synchronous attempt is permanent as soon as it is reserved");
@@ -374,7 +374,7 @@ public class EventBusReservationTest extends TestBase {
     @Test
     void reservePost_whenEqualityMovesAcceptedTimeIntoInterval_suppressesEvent() throws Exception {
         IntervalDedupHandler subscriber = new IntervalDedupHandler();
-        EventBus.SubIdentifier prototype = new EventBus.SubIdentifier(IntervalDedupHandler.class.getMethod("onEvent", Object.class));
+        EventBus.SubIdentifier prototype = new EventBus.SubIdentifier(IntervalDedupHandler.class.getMethod("onEvent", Object.class), Object.class);
         EventBus.SubIdentifier identifier = new EventBus.SubIdentifier(prototype, subscriber, null, ThreadMode.DEFAULT);
         Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
         reserve.setAccessible(true);
@@ -487,7 +487,7 @@ public class EventBusReservationTest extends TestBase {
     }
 
     private static EventBus.SubIdentifier asyncIdentifier(final Object subscriber) throws Exception {
-        final EventBus.SubIdentifier prototype = new EventBus.SubIdentifier(subscriber.getClass().getMethod("onEvent", String.class));
+        final EventBus.SubIdentifier prototype = new EventBus.SubIdentifier(subscriber.getClass().getMethod("onEvent", String.class), String.class);
         return new EventBus.SubIdentifier(prototype, subscriber, null, ThreadMode.THREAD_POOL_EXECUTOR);
     }
 

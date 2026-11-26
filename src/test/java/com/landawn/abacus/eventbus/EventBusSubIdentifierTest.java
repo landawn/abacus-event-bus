@@ -25,9 +25,9 @@ public class EventBusSubIdentifierTest extends TestBase {
         Method on = Handler.class.getMethod("on", String.class);
         Method other = Handler.class.getMethod("other", String.class);
 
-        EventBus.SubIdentifier protoA = new EventBus.SubIdentifier(on);
-        EventBus.SubIdentifier protoB = new EventBus.SubIdentifier(on);
-        EventBus.SubIdentifier protoOther = new EventBus.SubIdentifier(other);
+        EventBus.SubIdentifier protoA = new EventBus.SubIdentifier(on, on.getParameterTypes()[0]);
+        EventBus.SubIdentifier protoB = new EventBus.SubIdentifier(on, on.getParameterTypes()[0]);
+        EventBus.SubIdentifier protoOther = new EventBus.SubIdentifier(other, other.getParameterTypes()[0]);
 
         assertEquals(protoA, protoA);
         assertEquals(protoA, protoB);
@@ -66,7 +66,7 @@ public class EventBusSubIdentifierTest extends TestBase {
         }
 
         final Method method = SubscriberWithInterval.class.getDeclaredMethod("onEvent", String.class);
-        final EventBus.SubIdentifier sub = new EventBus.SubIdentifier(method);
+        final EventBus.SubIdentifier sub = new EventBus.SubIdentifier(method, String.class);
         final long intervalNanos = TimeUnit.MILLISECONDS.toNanos(100);
 
         assertFalse(sub.isWithinPostInterval(firstPostTime));

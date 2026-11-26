@@ -203,8 +203,9 @@ public @interface Subscribe {
      * counts as an attempt, while a submission for which {@code Executor.execute} throws (for example a
      * {@code RejectedExecutionException} under the default {@code AbortPolicy}) does not, because it was never
      * delivered - unless its task had already begun the callback by the time the bus handled that failure. So an
-     * inline executor that runs the callback and only then throws still counts it. A rejection policy that silently drops the task (such as {@code DiscardPolicy} or
-     * {@code DiscardOldestPolicy}) looks like a successful hand-off to the bus, so the dropped event still counts.
+     * inline executor that runs the callback and only then throws still counts it. A rejection policy that silently
+     * drops the task (such as {@code DiscardPolicy} or {@code DiscardOldestPolicy}) looks like a successful hand-off
+     * to the bus, so the dropped event still counts.
      *
      * <p>This is useful for throttling high-frequency events to prevent overwhelming the subscriber.</p>
      *

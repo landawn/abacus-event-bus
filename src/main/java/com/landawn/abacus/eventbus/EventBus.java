@@ -850,6 +850,12 @@ public class EventBus {
 
         final Class<?> matchType = wrapIfPrimitive(eventType);
 
+        // Scan the registry under one monitor. Do not answer from the delivery snapshots instead: the no-event-ID
+        // snapshot and the event-ID snapshots are separate, so reading one after the other can miss a handler
+        // registered without an ID after the first read and an event-ID handler unregistered before the second,
+        // returning false although a matching handler was registered throughout. Building those snapshots here
+        // would also copy every handler on each query interleaved with registration, where this scan stops at
+        // the first match.
         synchronized (registeredSubMap) {
             for (final List<SubIdentifier> subs : registeredSubMap.values()) {
                 for (final SubIdentifier sub : subs) {
@@ -1287,7 +1293,8 @@ public class EventBus {
             }
         }
 
-        return new ArrayList<>(subscriberMethodMap.values());
+        // Unmodifiable: this list is cached per class and shared by every bus and thread.
+        return List.copyOf(subscriberMethodMap.values());
     }
 
     /**
@@ -1681,7 +1688,8 @@ public class EventBus {
      * @throws IllegalArgumentException if {@code event} is {@code null}.
      */
     public EventBus post(final Object event) throws IllegalArgumentException {
-        return post((String) null, event);
+        // No (String) cast: this call compiles only while post(String, Object) is the sole two-argument post.
+        return post(null, event);
     }
 
     /**
@@ -1914,10 +1922,10 @@ public class EventBus {
         final String normalizedEventId = Strings.isEmpty(eventId) ? null : eventId;
 
         synchronized (stickyEventMap) {
-            final String val = stickyEventMap.get(event);
-            final String normalizedStoredEventId = Strings.isEmpty(val) ? null : val;
+            // postSticky stores event IDs normalized (null or non-empty), so the stored ID compares directly.
+            final String storedEventId = stickyEventMap.get(event);
 
-            if (N.equals(normalizedStoredEventId, normalizedEventId) && (val != null || stickyEventMap.containsKey(event))) {
+            if (N.equals(storedEventId, normalizedEventId) && (storedEventId != null || stickyEventMap.containsKey(event))) {
                 stickyEventMap.remove(event);
 
                 mapOfStickyEvent = null;
@@ -1971,9 +1979,9 @@ public class EventBus {
         final List<Object> keyToRemove = new ArrayList<>();
 
         synchronized (stickyEventMap) {
+            // Stored event IDs are already normalized by postSticky.
             for (final Map.Entry<Object, String> entry : stickyEventMap.entrySet()) {
-                if (N.equals(Strings.isEmpty(entry.getValue()) ? null : entry.getValue(), normalizedEventId)
-                        && matchType.isAssignableFrom(entry.getKey().getClass())) {
+                if (N.equals(entry.getValue(), normalizedEventId) && matchType.isAssignableFrom(entry.getKey().getClass())) {
                     keyToRemove.add(entry.getKey());
                 }
             }
@@ -2065,9 +2073,9 @@ public class EventBus {
         final List<T> result = new ArrayList<>();
 
         synchronized (stickyEventMap) {
+            // Stored event IDs are already normalized by postSticky.
             for (final Map.Entry<Object, String> entry : stickyEventMap.entrySet()) {
-                if (N.equals(Strings.isEmpty(entry.getValue()) ? null : entry.getValue(), normalizedEventId)
-                        && matchType.isAssignableFrom(entry.getKey().getClass())) {
+                if (N.equals(entry.getValue(), normalizedEventId) && matchType.isAssignableFrom(entry.getKey().getClass())) {
                     result.add(matchType.cast(entry.getKey()));
                 }
             }
@@ -2090,10 +2098,13 @@ public class EventBus {
      * <p>It is consulted only for the thread-mode override passed to {@code register(...)}; thread modes declared
      * in {@link Subscribe} annotations are not checked against it.</p>
      *
+     * <p>This and the other delivery internals are package-private: every constructor is private, so this class
+     * cannot be subclassed and {@code protected} access granted nothing beyond this package.</p>
+     *
      * @param threadMode the thread mode to check, may be {@code null}
      * @return {@code true} if the thread mode is supported, {@code false} otherwise
      */
-    protected boolean isSupportedThreadMode(final ThreadMode threadMode) {
+    boolean isSupportedThreadMode(final ThreadMode threadMode) {
         return threadMode == null || threadMode == ThreadMode.DEFAULT || threadMode == ThreadMode.THREAD_POOL_EXECUTOR;
     }
 
@@ -2105,7 +2116,7 @@ public class EventBus {
      * <p><b>Dispatch Behavior:</b></p>
      * <ul>
      *   <li>{@link ThreadMode#DEFAULT} - Event is delivered synchronously on the calling thread through
-     *       {@link #post(SubIdentifier, Object)}</li>
+     *       {@link #deliver(SubIdentifier, Object)}</li>
      *   <li>{@link ThreadMode#THREAD_POOL_EXECUTOR} - Event is submitted to this bus's executor (a background thread for the
      *       default executor; a caller-supplied executor may run it on the calling thread)</li>
      * </ul>
@@ -2114,7 +2125,7 @@ public class EventBus {
      * and for both thread modes, so they follow the order and spacing in which events are <i>posted</i> rather
      * than the order in which an executor happens to run them. A suppressed asynchronous event is never
      * handed to the executor. An accepted asynchronous event is enqueued as an invoke-only task (it does not
-     * pass through {@link #post(SubIdentifier, Object)} again). Its reservation becomes permanent when
+     * pass through {@link #deliver(SubIdentifier, Object)} again). Its reservation becomes permanent when
      * {@link Executor#execute(Runnable)} returns successfully or the task begins its callback, whichever
      * happens first. If any throwable escapes {@code execute} and the task has not begun its callback by the time
      * this method handles it, the reservation is released so it cannot throttle or deduplicate later events (a task
@@ -2130,7 +2141,7 @@ public class EventBus {
      *
      * <p>For {@code THREAD_POOL_EXECUTOR}, an exception thrown by the event's {@code equals()} while
      * deduplicating also propagates from this method, before anything is reserved or submitted; for
-     * {@code DEFAULT}, {@link #post(SubIdentifier, Object)} logs it.</p>
+     * {@code DEFAULT}, {@link #deliver(SubIdentifier, Object)} logs it.</p>
      *
      * @param identifier the subscriber identifier containing delivery configuration including thread mode,
      *                   subscriber instance, and method to invoke
@@ -2139,10 +2150,10 @@ public class EventBus {
      * @throws RejectedExecutionException if the thread mode is {@link ThreadMode#THREAD_POOL_EXECUTOR} and the executor
      *         rejects the delivery task
      */
-    protected void dispatch(final SubIdentifier identifier, final Object event) throws IllegalArgumentException, RejectedExecutionException {
+    void dispatch(final SubIdentifier identifier, final Object event) throws IllegalArgumentException, RejectedExecutionException {
         switch (identifier.threadMode) {
             case DEFAULT:
-                post(identifier, event);
+                deliver(identifier, event);
 
                 return;
 
@@ -2182,7 +2193,8 @@ public class EventBus {
     /**
      * Delivers an event to a specific subscriber method.
      * This method handles interval filtering, deduplication, and actual method invocation
-     * by calling the subscriber's method via reflection.
+     * by calling the subscriber's method via reflection. It is named {@code deliver}, not {@code post}, so that a
+     * {@code post(null, event)} call made within this package is not ambiguous with {@link #post(String, Object)}.
      *
      * <p><b>Thread Safety:</b> Filtering atomically reserves each accepted delivery attempt before
      * logging or invoking the subscriber. Equality checks, logging and subscriber callbacks execute
@@ -2214,7 +2226,7 @@ public class EventBus {
      *            and filtering configuration (interval, deduplicate)
      * @param event the event object to deliver to the subscriber
      */
-    protected void post(final SubIdentifier sub, final Object event) {
+    void deliver(final SubIdentifier sub, final Object event) {
         try {
             // A synchronous attempt can never be released, so it is committed in the critical section that reserves it.
             final Reservation reservation = reserve(sub, event, true);
@@ -2373,7 +2385,7 @@ public class EventBus {
      * including the method reference, parameter type, thread mode, filtering options,
      * and runtime state such as the last post time and previous event for deduplication.
      */
-    protected static final class SubIdentifier {
+    static final class SubIdentifier {
 
         /** The subscriber object instance on which the method will be invoked. {@code null} for prototype entries. */
         final Object instance;
@@ -2597,19 +2609,15 @@ public class EventBus {
         }
 
         /**
-         * Constructs a prototype {@code SubIdentifier} from a subscriber method, using the method's erased
-         * parameter type as the event type. The resulting instance has no subscriber object ({@link #instance} is {@code null}) and
-         * is used as a template to create bound instances via
-         * {@link #SubIdentifier(SubIdentifier, Object, String, ThreadMode)}.
+         * Constructs a prototype {@code SubIdentifier} from a subscriber method. The resulting instance has no
+         * subscriber object ({@link #instance} is {@code null}) and is used as a template to create bound instances
+         * via {@link #SubIdentifier(SubIdentifier, Object, String, ThreadMode)}. Makes {@code method} accessible.
          *
          * @param method the subscriber method annotated with {@link Subscribe}, or the {@code on} method
          *               of a {@link Subscriber} implementation
+         * @param eventType the event type the handler accepts, resolved against the subscriber class; it may differ
+         *                  from the method's erased parameter type, which reflection still uses to invoke it
          */
-        SubIdentifier(final Method method) {
-            this(method, method.getParameterTypes()[0]);
-        }
-
-        /** Uses a resolved event type independently of the method's erased invocation signature. */
         SubIdentifier(final Method method, final Class<?> eventType) {
             final Subscribe subscribe = method.getAnnotation(Subscribe.class);
             instance = null;

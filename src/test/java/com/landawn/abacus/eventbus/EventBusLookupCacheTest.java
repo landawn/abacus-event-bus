@@ -6,14 +6,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.junit.jupiter.api.Assertions.fail;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -215,7 +219,9 @@ public class EventBusLookupCacheTest extends TestBase {
         EventBus bus = EventBus.create();
         Unfiltered handler = new Unfiltered();
         bus.register(handler);
-        bus.post((String) null, "null").post("", "").post("missing", "ignored");
+        // Deliberately uncast: this compiles only while no other two-argument post overload (such as the former
+        // package-private post(SubIdentifier, Object)) makes a null event ID ambiguous.
+        bus.post(null, "null").post("", "").post("missing", "ignored");
         assertEquals(List.of("null", ""), handler.events);
         assertTrue(cache(bus).isEmpty());
         String id = "\u9ecf\u6027\ud83d\ude80";
@@ -285,6 +291,97 @@ public class EventBusLookupCacheTest extends TestBase {
         public void onAny(String event) {
             events.add("any:" + event);
         }
+    }
+
+    /**
+     * Regression test: answering from the no-event-ID and event-ID delivery snapshots one after the other returned
+     * {@code false} when a handler without an ID registered after the first read and an event-ID handler unregistered
+     * before the second, although a matching handler was registered throughout. The writer below keeps at least one
+     * {@code String} handler registered at every instant, so {@code hasSubscribers} must never answer {@code false}.
+     * The race is probabilistic; many handoffs make the old interleaving likely.
+     */
+    @Test
+    @Timeout(60)
+    void hasSubscribers_whenMatchingHandlersHandOffAcrossEventIds_neverReportsNone() throws Exception {
+        EventBus bus = EventBus.create();
+        Subscriber<String> named = new Subscriber<>() {
+            @Override
+            public void on(String event) {
+            }
+        };
+        Unfiltered unnamed = new Unfiltered();
+        bus.register(named, "named");
+
+        AtomicBoolean done = new AtomicBoolean();
+        AtomicInteger falseAnswers = new AtomicInteger();
+        AtomicInteger queries = new AtomicInteger();
+        // An exception escaping a plain Thread is only printed, and join() still returns normally, so the reader
+        // hands any failure back to be rethrown below (as TestBase.runConcurrently does).
+        AtomicReference<Throwable> readerFailure = new AtomicReference<>();
+        Thread reader = new Thread(() -> {
+            try {
+                while (!done.get()) {
+                    if (!bus.hasSubscribers(String.class)) {
+                        falseAnswers.incrementAndGet();
+                    }
+                    queries.incrementAndGet();
+                }
+            } catch (Throwable e) {
+                readerFailure.set(e);
+            }
+        });
+        reader.start();
+        try {
+            for (int i = 0; i < 50_000; i++) {
+                // Register the replacement before removing the current handler, in both directions.
+                bus.register(unnamed).unregister(named);
+                bus.register(named, "named").unregister(unnamed);
+            }
+        } finally {
+            done.set(true);
+            reader.join();
+        }
+
+        if (readerFailure.get() != null) {
+            fail("hasSubscribers failed on the reader thread", readerFailure.get());
+        }
+        assertTrue(queries.get() > 0);
+        assertEquals(0, falseAnswers.get(), "a matching handler was registered throughout every query");
+    }
+
+    @Test
+    void hasSubscribers_whenOnlyEventIdHandlersMatch_tracksRegistryMembership() {
+        EventBus bus = EventBus.create();
+        Subscriber<Integer> numbers = new Subscriber<>() {
+            @Override
+            public void on(Integer event) {
+            }
+        };
+        assertFalse(bus.hasSubscribers(Integer.class));
+
+        bus.register(numbers, "first");
+        assertTrue(bus.hasSubscribers(Integer.class));
+        assertFalse(bus.hasSubscribers(Number.class), "a handler for a subtype does not accept its supertype");
+
+        // Re-registering under another ID replaces the registration. hasSubscribers ignores event IDs, so it stays
+        // true; the ID-aware query checks that the handler actually moved.
+        bus.register(numbers, "second");
+        assertTrue(bus.hasSubscribers(Integer.class));
+        assertTrue(bus.subscribers("first", Integer.class).isEmpty(), "the old event ID no longer has the handler");
+        assertEquals(List.of(numbers), bus.subscribers("second", Integer.class));
+        bus.unregister(numbers);
+        assertFalse(bus.hasSubscribers(Integer.class));
+    }
+
+    @Test
+    void register_whenClassMetadataIsCached_sharesAnUnmodifiableHandlerList() throws Exception {
+        EventBus.create().register(new MixedIds());
+        var field = EventBus.class.getDeclaredField("classMetaSubMap");
+        field.setAccessible(true);
+        List<?> handlers = (List<?>) ((ClassValue<?>) field.get(null)).get(MixedIds.class);
+
+        assertEquals(3, handlers.size());
+        assertThrows(UnsupportedOperationException.class, handlers::clear, "the per-class cache is shared by every bus");
     }
 
     private static Map<?, ?> cache(EventBus bus) throws Exception {
