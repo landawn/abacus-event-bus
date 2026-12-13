@@ -205,22 +205,29 @@ public class EventBusStickyTest extends TestBase {
     }
 
     @Test
-    void postSticky_whenSameObjectIsReposted_updatesItsRetainedChannel() {
+    void postSticky_whenSameObjectIsPostedToDifferentChannels_retainsIndependentlyPerChannel() {
         String event = new String("retained");
         eventBus.postSticky("old", event);
         eventBus.postSticky("new", event);
 
-        assertTrue(eventBus.stickyEvents("old", String.class).isEmpty());
-        List<String> retained = eventBus.stickyEvents("new", String.class);
-        assertEquals(1, retained.size());
-        assertSame(event, retained.get(0));
+        List<String> oldRetained = eventBus.stickyEvents("old", String.class);
+        List<String> newRetained = eventBus.stickyEvents("new", String.class);
+        assertEquals(1, oldRetained.size());
+        assertSame(event, oldRetained.get(0));
+        assertEquals(1, newRetained.size());
+        assertSame(event, newRetained.get(0));
+
         StickyStringSubscriber oldChannel = new StickyStringSubscriber();
         StickyStringSubscriber newChannel = new StickyStringSubscriber();
         eventBus.register(oldChannel, "old").register(newChannel, "new");
-        assertTrue(oldChannel.receivedEvents.isEmpty());
+        assertEquals(List.of(event), oldChannel.receivedEvents);
         assertEquals(List.of(event), newChannel.receivedEvents);
-        assertFalse(eventBus.removeStickyEvent("old", event));
+
+        assertTrue(eventBus.removeStickyEvent("old", event));
+        assertTrue(eventBus.stickyEvents("old", String.class).isEmpty());
+        assertEquals(List.of(event), eventBus.stickyEvents("new", String.class));
         assertTrue(eventBus.removeStickyEvent("new", event));
+        assertTrue(eventBus.stickyEvents("new", String.class).isEmpty());
     }
 
     @Test
@@ -391,6 +398,50 @@ public class EventBusStickyTest extends TestBase {
     @Test
     void removeStickyEvent_whenEventIsAbsent_returnsFalse() {
         assertFalse(eventBus.removeStickyEvent("never posted"));
+        assertFalse(eventBus.removeStickyEvent(null));
+        assertFalse(eventBus.removeStickyEvent("id", null));
+    }
+
+    @Test
+    void postSticky_whenSharedEnumOrCachedBoxedValuePostedAcrossChannels_doesNotClobberOtherChannels() {
+        eventBus.postSticky("serviceA", ThreadMode.DEFAULT);
+        eventBus.postSticky("serviceB", ThreadMode.DEFAULT);
+        eventBus.postSticky("countA", 1);
+        eventBus.postSticky("countB", 1);
+        eventBus.postSticky("literalA", "READY");
+        eventBus.postSticky("literalB", "READY");
+        eventBus.postSticky("READY");
+
+        assertEquals(List.of(ThreadMode.DEFAULT), eventBus.stickyEvents("serviceA", ThreadMode.class));
+        assertEquals(List.of(ThreadMode.DEFAULT), eventBus.stickyEvents("serviceB", ThreadMode.class));
+        assertEquals(List.of(1), eventBus.stickyEvents("countA", Integer.class));
+        assertEquals(List.of(1), eventBus.stickyEvents("countB", Integer.class));
+        assertEquals(List.of("READY"), eventBus.stickyEvents("literalA", String.class));
+        assertEquals(List.of("READY"), eventBus.stickyEvents("literalB", String.class));
+        assertEquals(List.of("READY"), eventBus.stickyEvents(String.class));
+
+        assertTrue(eventBus.removeStickyEvent("serviceA", ThreadMode.DEFAULT));
+        assertTrue(eventBus.stickyEvents("serviceA", ThreadMode.class).isEmpty());
+        assertEquals(List.of(ThreadMode.DEFAULT), eventBus.stickyEvents("serviceB", ThreadMode.class));
+    }
+
+    @Test
+    void removeAllStickyEvents_whenChannelsCleared_replacesBackingChannelMap() throws Exception {
+        java.lang.reflect.Field field = EventBus.class.getDeclaredField("stickyChannels");
+        field.setAccessible(true);
+        for (int i = 0; i < 64; i++) {
+            eventBus.postSticky("burst-" + i, "v" + i);
+        }
+        Object beforeClear = field.get(eventBus);
+        assertTrue(eventBus.removeAllStickyEvents());
+        Object afterClear = field.get(eventBus);
+        assertTrue(beforeClear != afterClear, "removeAllStickyEvents must replace stickyChannels to release peak table capacity");
+
+        eventBus.postSticky("single", "only");
+        Object beforeRemoveLast = field.get(eventBus);
+        assertTrue(eventBus.removeStickyEvent("single", "only"));
+        Object afterRemoveLast = field.get(eventBus);
+        assertTrue(beforeRemoveLast != afterRemoveLast, "Removing the last named sticky event must replace stickyChannels");
     }
 
     @Test
@@ -621,7 +672,7 @@ public class EventBusStickyTest extends TestBase {
     }
 
     @Test
-    void register_whenPendingEventMovesAwayAndBack_replaysOnlyUnchangedEntries() {
+    void register_whenPendingEventIsPostedToAnotherChannel_leavesThisChannelReplayIntact() {
         eventBus.postSticky("id", "a").postSticky("id", "b").postSticky("id", "c");
         List<String> received = new ArrayList<>();
         eventBus.register(new Object() {
@@ -630,13 +681,18 @@ public class EventBusStickyTest extends TestBase {
                 received.add(event);
                 if (received.size() == 1) {
                     String pending = "a".equals(event) ? "b" : "a";
-                    eventBus.postSticky("other", pending).postSticky("id", pending);
+                    // Posting the same instance to another channel does not evict it from "id";
+                    // removing and reposting it on "id" ends its old retention and delivers live once.
+                    eventBus.postSticky("other", pending);
+                    eventBus.removeStickyEvent("id", pending);
+                    eventBus.postSticky("id", pending);
                 }
             }
         });
 
         assertEquals(3, received.size());
         assertTrue(received.containsAll(List.of("a", "b", "c")));
+        assertEquals(1, eventBus.stickyEvents("other", String.class).size());
     }
 
     @Test

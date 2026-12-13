@@ -2,15 +2,26 @@ package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.File;
+import java.net.URL;
+import java.net.URLClassLoader;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
 
+import javax.tools.JavaCompiler;
+import javax.tools.ToolProvider;
+
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
+import com.landawn.abacus.CrossPackageBridgeMiddle;
 import com.landawn.abacus.TestBase;
 
 @Tag("unit")
@@ -445,5 +456,767 @@ public class EventBusDiscoveryRegressionTest extends TestBase {
         WildcardHandler(final Owner<?, ?, ?> owner) {
             owner.super();
         }
+    }
+
+    @Test
+    void register_whenInnerSubclassSelfOrSwapBindsOwnerTypeVariable_resolvesBridgeOnce() {
+        final EventBus bus = EventBus.create();
+        final SelfBoundOwner<Integer>.Child selfChild = new SelfBoundOwner<Integer>().new Child();
+        bus.register(selfChild);
+        assertFalse(bus.hasSubscribers(null, Integer.class));
+        bus.post(1).post("child", 2);
+        assertEquals(List.of(2), selfChild.events);
+        bus.register(selfChild, "all").post("all", 3);
+        assertEquals(List.of(2, 3), selfChild.events);
+
+        final EventBus swapBus = EventBus.create();
+        final SwapBoundOwner<Integer, Double>.Swapped swapped = new SwapBoundOwner<Integer, Double>().new Swapped(new SwapBoundOwner<>());
+        swapBus.register(swapped);
+        assertFalse(swapBus.hasSubscribers(null, Integer.class));
+        swapBus.post(10).post("swapped", 20);
+        assertEquals(List.of(20), swapped.events);
+        swapBus.register(swapped, "all").post("all", 30);
+        assertEquals(List.of(20, 30), swapped.events);
+    }
+
+    public static class SelfBoundOwner<A extends Number> {
+        public class Base<T> implements Subscriber<T> {
+            final List<T> events = new ArrayList<>();
+
+            @Override
+            public void on(final T event) {
+                events.add(event);
+            }
+        }
+
+        public class Child extends Base<A> {
+            @Override
+            @Subscribe(eventId = "child")
+            public void on(final A event) {
+                super.on(event);
+            }
+        }
+    }
+
+    public static class SwapBoundOwner<A extends Number, B extends Number> {
+        public class Base<T> implements Subscriber<T> {
+            final List<T> events = new ArrayList<>();
+
+            @Override
+            public void on(final T event) {
+                events.add(event);
+            }
+        }
+
+        public class Swapped extends SwapBoundOwner<B, A>.Base<A> {
+            Swapped(final SwapBoundOwner<B, A> owner) {
+                owner.super();
+            }
+
+            @Override
+            @Subscribe(eventId = "swapped")
+            public void on(final A event) {
+                super.on(event);
+            }
+        }
+    }
+
+    @Test
+    void register_whenWildcardOwnerSubclassOverridesByErasure_resolvesBridgeOnce() {
+        final EventBus unboundedBus = EventBus.create();
+        final UnboundedWildcardChild unbounded = new UnboundedWildcardChild(new BoundedWildcardOwner<>());
+        unboundedBus.register(unbounded);
+        assertFalse(unboundedBus.hasSubscribers(null, Integer.class));
+        unboundedBus.post(1).post("child", 2);
+        assertEquals(List.of(2), unbounded.events);
+        unboundedBus.register(unbounded, "all").post("all", 3);
+        assertEquals(List.of(2, 3), unbounded.events);
+
+        final EventBus lowerBus = EventBus.create();
+        final LowerWildcardChild lower = new LowerWildcardChild(new BoundedWildcardOwner<>());
+        lowerBus.register(lower);
+        assertFalse(lowerBus.hasSubscribers(null, Integer.class));
+        lowerBus.post(10).post("child", 20);
+        assertEquals(List.of(20), lower.events);
+        lowerBus.register(lower, "all").post("all", 30);
+        assertEquals(List.of(20, 30), lower.events);
+    }
+
+    public static class BoundedWildcardOwner<T extends Number> {
+        public class Base implements Subscriber<T> {
+            final List<Number> events = new ArrayList<>();
+
+            @Override
+            public void on(final T event) {
+                events.add(event);
+            }
+        }
+    }
+
+    public static final class UnboundedWildcardChild extends BoundedWildcardOwner<?>.Base {
+        UnboundedWildcardChild(final BoundedWildcardOwner<?> owner) {
+            owner.super();
+        }
+
+        @Override
+        @Subscribe(eventId = "child")
+        public void on(final Number event) {
+            events.add(event);
+        }
+    }
+
+    public static final class LowerWildcardChild extends BoundedWildcardOwner<? super Integer>.Base {
+        LowerWildcardChild(final BoundedWildcardOwner<? super Integer> owner) {
+            owner.super();
+        }
+
+        @Override
+        @Subscribe(eventId = "child")
+        public void on(final Number event) {
+            events.add(event);
+        }
+    }
+
+    @Test
+    void register_whenGenericMethodArrayParameterIsOverridden_resolvesBridgeOnce() {
+        final EventBus concreteBus = EventBus.create();
+        final ConcreteArrayChild concrete = new ConcreteArrayChild();
+        concreteBus.register(concrete);
+        assertFalse(concreteBus.hasSubscribers("base", String[].class));
+        concreteBus.post("base", new String[] { "a" }).post("child", new String[] { "b" });
+        assertEquals(List.of("child"), concrete.events);
+        concreteBus.register(concrete, "all").post("all", new String[] { "c" });
+        assertEquals(List.of("child", "child"), concrete.events);
+
+        final EventBus genericBus = EventBus.create();
+        final GenericArrayChild generic = new GenericArrayChild();
+        genericBus.register(generic);
+        assertFalse(genericBus.hasSubscribers("base", String[].class));
+        genericBus.post("base", new String[] { "a" }).post("generic", new String[] { "b" });
+        assertEquals(List.of("generic"), generic.events);
+        genericBus.register(generic, "all").post("all", new String[] { "c" });
+        assertEquals(List.of("generic", "generic"), generic.events);
+    }
+
+    public static class GenericArrayBase<A> {
+        final List<String> events = new ArrayList<>();
+
+        @Subscribe(eventId = "base")
+        public <B extends A> void handle(final B[] event) {
+            events.add("base");
+        }
+    }
+
+    public static final class ConcreteArrayChild extends GenericArrayBase<String> {
+        @Override
+        @Subscribe(eventId = "child")
+        public void handle(final String[] event) {
+            events.add("child");
+        }
+    }
+
+    public static final class GenericArrayChild extends GenericArrayBase<String> {
+        @Override
+        @Subscribe(eventId = "generic")
+        public <C extends String> void handle(final C[] event) {
+            events.add("generic");
+        }
+    }
+
+    @Test
+    void register_whenCrossPackagePackagePrivateMethodSharesErasedSignature_ignoresUninheritedMethod() {
+        final EventBus bus = EventBus.create();
+        final CrossPackageBridgeChild child = new CrossPackageBridgeChild();
+        bus.register(child);
+
+        assertFalse(bus.hasSubscribers(null, String.class));
+        bus.post("ignored").post("child", "delivered");
+        assertEquals(List.of("delivered"), child.events);
+
+        bus.register(child, "all").post("all", "once");
+        assertEquals(List.of("delivered", "once"), child.events);
+    }
+
+    public static class PackagePrivateObjectBase {
+        void on(final Object event) {
+        }
+    }
+
+    public static final class CrossPackageBridgeChild extends CrossPackageBridgeMiddle {
+        final List<String> events = new ArrayList<>();
+
+        @Override
+        @Subscribe(eventId = "child")
+        public void on(final String event) {
+            events.add(event);
+        }
+    }
+
+    @Test
+    void register_whenRawNonStaticInnerSuperclassSitsBesideOverload_keepsBothHandlers() {
+        final EventBus bus = EventBus.create();
+        @SuppressWarnings("rawtypes")
+        final RawOuterInnerChild child = new RawOuterInnerChild(new StringOuter());
+        bus.register(child);
+
+        assertTrue(bus.hasSubscribers("base", String.class));
+        assertTrue(bus.hasSubscribers("overload", String.class));
+        bus.post("base", "one").post("overload", "two");
+        assertEquals(List.of("base:one"), child.baseEvents);
+        assertEquals(List.of("two"), child.overloads);
+    }
+
+    static class OuterForInner<T> {
+        class Base {
+            final List<Object> baseEvents = new ArrayList<>();
+
+            @Subscribe(eventId = "base")
+            public void handle(final T event) {
+                baseEvents.add("base:" + event);
+            }
+        }
+    }
+
+    static class StringOuter<X> extends OuterForInner<String> {
+        class Inner extends Base {
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static final class RawOuterInnerChild extends StringOuter.Inner {
+        final List<String> overloads = new ArrayList<>();
+
+        RawOuterInnerChild(final StringOuter outer) {
+            outer.super();
+        }
+
+        @Subscribe(eventId = "overload")
+        public void handle(final String event) {
+            overloads.add(event);
+        }
+    }
+
+    @Test
+    void register_whenRawSubclassDeclaresUnannotatedObjectOverride_widensEventTypeToObject() {
+        final EventBus bus = EventBus.create();
+        final RawUnannotatedObjectOverride subscriber = new RawUnannotatedObjectOverride();
+
+        assertThrows(IllegalArgumentException.class, () -> bus.register(subscriber));
+        bus.register(subscriber, "raw");
+        bus.post("raw", 42).post("raw", "hello");
+        assertEquals(List.of(42, "hello"), subscriber.values);
+    }
+
+    public static class GenericSubBase<T> implements Subscriber<T> {
+        final List<Object> values = new ArrayList<>();
+
+        @Override
+        public void on(final T event) {
+            values.add("base:" + event);
+        }
+    }
+
+    public static class StringSubMid<X> extends GenericSubBase<String> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawUnannotatedObjectOverride extends StringSubMid {
+        @Override
+        public void on(final Object event) {
+            values.add(event);
+        }
+    }
+
+    @Test
+    void register_whenHandlerUsesIntersectionBounds_requiresEveryBound() {
+        final EventBus bus = EventBus.create();
+        final IntersectionClassHandler<?> classHandler = new IntersectionClassHandler<>();
+        final IntersectionMethodHandler methodHandler = new IntersectionMethodHandler();
+        final IntersectionSubscriber<?> subHandler = new IntersectionSubscriber<>();
+        bus.register(classHandler).register(methodHandler).register(subHandler);
+
+        final Runnable onlyRunnable = () -> {
+        };
+        final RunnableCharSequence both = new RunnableCharSequence("ok");
+
+        assertFalse(bus.hasSubscribers(onlyRunnable.getClass()));
+        assertTrue(bus.hasSubscribers(RunnableCharSequence.class));
+
+        bus.post(onlyRunnable).post("only-charseq").post(both);
+
+        assertEquals(List.of(2), classHandler.lengths);
+        assertEquals(List.of(2), methodHandler.lengths);
+        assertEquals(List.of(2), subHandler.lengths);
+    }
+
+    static final class IntersectionClassHandler<T extends Runnable & CharSequence> {
+        final List<Integer> lengths = new ArrayList<>();
+
+        @Subscribe
+        public void on(final T event) {
+            event.run();
+            lengths.add(event.length());
+        }
+    }
+
+    static final class IntersectionMethodHandler {
+        final List<Integer> lengths = new ArrayList<>();
+
+        @Subscribe
+        public <T extends Runnable & CharSequence> void on(final T event) {
+            event.run();
+            lengths.add(event.length());
+        }
+    }
+
+    static final class IntersectionSubscriber<T extends Runnable & CharSequence> implements Subscriber<T> {
+        final List<Integer> lengths = new ArrayList<>();
+
+        @Override
+        public void on(final T event) {
+            event.run();
+            lengths.add(event.length());
+        }
+    }
+
+    static final class RunnableCharSequence implements Runnable, CharSequence {
+        final String text;
+
+        RunnableCharSequence(final String text) {
+            this.text = text;
+        }
+
+        @Override
+        public void run() {
+        }
+
+        @Override
+        public int length() {
+            return text.length();
+        }
+
+        @Override
+        public char charAt(final int index) {
+            return text.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return text.subSequence(start, end);
+        }
+    }
+
+    @Test
+    void register_whenSiblingInterfacesUseZeroAndNegativeInterval_treatsMetadataAsEquivalent() {
+        final EventBus bus = EventBus.create();
+        final EquivalentIntervalImpl impl = new EquivalentIntervalImpl();
+        bus.register(impl).post("a").post("b");
+        assertEquals(List.of("a", "b"), impl.events);
+    }
+
+    interface ZeroIntervalContract {
+        @Subscribe(intervalMillis = 0)
+        void on(String event);
+    }
+
+    interface NegativeIntervalContract {
+        @Subscribe(intervalMillis = -1)
+        void on(String event);
+    }
+
+    static final class EquivalentIntervalImpl implements ZeroIntervalContract, NegativeIntervalContract {
+        final List<String> events = new ArrayList<>();
+
+        @Override
+        public void on(final String event) {
+            events.add(event);
+        }
+    }
+
+    @Test
+    void register_whenAgreeingSiblingInterfacesHaveDifferentOrder_selectsNarrowerMethodDeterministically() throws Exception {
+        final var field = EventBus.class.getDeclaredField("classMetaSubMap");
+        field.setAccessible(true);
+        final ClassValue<?> cache = (ClassValue<?>) field.get(null);
+        final List<?> order1 = (List<?>) cache.get(NarrowFirstOrder.class);
+        final List<?> order2 = (List<?>) cache.get(GenericFirstOrder.class);
+
+        final EventBus.SubIdentifier sub1 = (EventBus.SubIdentifier) order1.getFirst();
+        final EventBus.SubIdentifier sub2 = (EventBus.SubIdentifier) order2.getFirst();
+        assertEquals(String.class, sub1.method.getParameterTypes()[0]);
+        assertEquals(String.class, sub2.method.getParameterTypes()[0]);
+    }
+
+    interface AgreeingGeneric<T> {
+        @Subscribe(eventId = "agree")
+        void on(T event);
+    }
+
+    interface AgreeingString {
+        @Subscribe(eventId = "agree")
+        void on(String event);
+    }
+
+    static final class NarrowFirstOrder implements AgreeingString, AgreeingGeneric<String> {
+        @Override
+        public void on(final String event) {
+        }
+    }
+
+    static final class GenericFirstOrder implements AgreeingGeneric<String>, AgreeingString {
+        @Override
+        public void on(final String event) {
+        }
+    }
+
+    @Test
+    void register_whenLocalOrAnonymousClassCapturesMethodIntersectionBounds_requiresEveryBound() {
+        final List<Integer> received = new ArrayList<>();
+        final Object handler = makeStaticGenericMethodHandler(received);
+        final EventBus bus = EventBus.create().register(handler);
+
+        final Runnable onlyRunnable = () -> {
+        };
+        final RunnableCharSequence both = new RunnableCharSequence("abc");
+        assertFalse(bus.hasSubscribers(onlyRunnable.getClass()));
+        assertTrue(bus.hasSubscribers(RunnableCharSequence.class));
+
+        bus.post(onlyRunnable).post("text").post(both);
+        assertEquals(List.of(3), received);
+    }
+
+    private static <T extends Runnable & CharSequence> Object makeStaticGenericMethodHandler(final List<Integer> received) {
+        return new Object() {
+            @Subscribe
+            public void on(final T event) {
+                event.run();
+                received.add(event.length());
+            }
+        };
+    }
+
+    @Test
+    void register_whenWildcardCapturesIntersectionOrIncomparableBounds_requiresEveryBound() {
+        final EventBus bus = EventBus.create();
+        final IntersectionWildcardSub intersectionSub = new IntersectionWildcardSub(new IntersectionWildcardOwner<>());
+        final IncomparableWildcardSub incomparableSub = new IncomparableWildcardSub(new RunnableWildcardOwner<>());
+        bus.register(intersectionSub).register(incomparableSub);
+
+        final Runnable onlyRunnable = () -> {
+        };
+        final RunnableCharSequence both = new RunnableCharSequence("abcd");
+        assertFalse(bus.hasSubscribers(onlyRunnable.getClass()));
+        assertFalse(bus.hasSubscribers(String.class));
+        assertTrue(bus.hasSubscribers(RunnableCharSequence.class));
+
+        bus.post(onlyRunnable).post("only-charseq").post(both);
+        assertEquals(List.of(4), intersectionSub.lengths);
+        assertEquals(List.of(4), incomparableSub.lengths);
+    }
+
+    static class IntersectionWildcardOwner<T extends Runnable & CharSequence> {
+        class Handler implements Subscriber<T> {
+            final List<Integer> lengths = new ArrayList<>();
+
+            @Override
+            public void on(final T event) {
+                event.run();
+                lengths.add(event.length());
+            }
+        }
+    }
+
+    static final class IntersectionWildcardSub extends IntersectionWildcardOwner<?>.Handler {
+        IntersectionWildcardSub(final IntersectionWildcardOwner<?> owner) {
+            owner.super();
+        }
+    }
+
+    static class RunnableWildcardOwner<T extends Runnable> {
+        class Handler implements Subscriber<T> {
+            final List<Integer> lengths = new ArrayList<>();
+
+            @Override
+            public void on(final T event) {
+                event.run();
+                lengths.add(((CharSequence) event).length());
+            }
+        }
+    }
+
+    static final class IncomparableWildcardSub extends RunnableWildcardOwner<? extends CharSequence>.Handler {
+        IncomparableWildcardSub(final RunnableWildcardOwner<? extends CharSequence> owner) {
+            owner.super();
+        }
+    }
+
+    @Test
+    void register_whenPublicSubclassInheritsHiddenRawOverride_widensThroughVisibilityBridge() {
+        final EventBus bus = EventBus.create();
+        final PublicChildOfHiddenRaw subscriber = new PublicChildOfHiddenRaw();
+
+        assertThrows(IllegalArgumentException.class, () -> bus.register(subscriber));
+        bus.register(subscriber, "raw");
+        bus.post("raw", 99).post("raw", "text");
+        assertEquals(List.of(99, "text"), subscriber.values);
+    }
+
+    @SuppressWarnings("rawtypes")
+    static class HiddenRawObjectOverride extends StringSubMid {
+        @Override
+        public void on(final Object event) {
+            values.add(event);
+        }
+    }
+
+    public static final class PublicChildOfHiddenRaw extends HiddenRawObjectOverride {
+    }
+
+    @Test
+    void register_whenHandlerUsesGenericArrayOfIntersectionBound_requiresEveryArrayBound() {
+        final EventBus bus = EventBus.create();
+        final IntersectionArrayHandler handler = new IntersectionArrayHandler();
+        bus.register(handler);
+
+        final Runnable[] onlyRunnableArray = { () -> {
+        } };
+        final RunnableCharSequence[] bothArray = { new RunnableCharSequence("xy") };
+
+        assertFalse(bus.hasSubscribers(Runnable[].class));
+        assertTrue(bus.hasSubscribers(RunnableCharSequence[].class));
+
+        bus.post(onlyRunnableArray).post(new String[] { "a" }).post(bothArray);
+        assertEquals(List.of(2), handler.lengths);
+    }
+
+    static final class IntersectionArrayHandler {
+        final List<Integer> lengths = new ArrayList<>();
+
+        @Subscribe
+        public <T extends Runnable & CharSequence> void on(final T[] events) {
+            for (final T event : events) {
+                event.run();
+                lengths.add(event.length());
+            }
+        }
+    }
+
+    @Test
+    void register_whenUnannotatedSubscriberHasObjectAndSecondaryBound_allowsUnqualifiedRegistration() {
+        final EventBus bus = EventBus.create();
+        final ObjectAndCharSequenceSubscriber<?> subscriber = new ObjectAndCharSequenceSubscriber<>();
+
+        bus.register(subscriber);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        assertTrue(bus.hasSubscribers(String.class));
+        bus.post(42).post("accepted");
+        assertEquals(List.of("accepted"), subscriber.values);
+    }
+
+    static final class ObjectAndCharSequenceSubscriber<T extends Object & CharSequence> implements Subscriber<T> {
+        final List<CharSequence> values = new ArrayList<>();
+
+        @Override
+        public void on(final T event) {
+            values.add(event);
+        }
+    }
+
+    @Test
+    void register_whenGenericArrayBindingUsesIntersectionBound_preservesEveryArrayBound() {
+        final EventBus bus = EventBus.create();
+        final IntersectionArraySubscriber<?> sub = new IntersectionArraySubscriber<>();
+        final InheritedIntersectionArrayHandler<?> inherited = new InheritedIntersectionArrayHandler<>();
+        bus.register(sub).register(inherited);
+
+        final Runnable[] onlyRunnableArray = { () -> {
+        } };
+        final RunnableCharSequence[] bothArray = { new RunnableCharSequence("abc") };
+
+        assertFalse(bus.hasSubscribers(Runnable[].class));
+        assertTrue(bus.hasSubscribers(RunnableCharSequence[].class));
+
+        bus.post(onlyRunnableArray).post(new String[] { "a" }).post(bothArray);
+        assertEquals(List.of(3), sub.lengths);
+        assertEquals(List.of(3), inherited.lengths);
+    }
+
+    static final class IntersectionArraySubscriber<T extends Runnable & CharSequence> implements Subscriber<T[]> {
+        final List<Integer> lengths = new ArrayList<>();
+
+        @Override
+        public void on(final T[] events) {
+            for (final T event : events) {
+                event.run();
+                lengths.add(event.length());
+            }
+        }
+    }
+
+    static class GenericArrayParamBase<U> {
+        final List<Object> raw = new ArrayList<>();
+
+        @Subscribe
+        public void handle(final U event) {
+            raw.add(event);
+        }
+    }
+
+    static final class InheritedIntersectionArrayHandler<T extends Runnable & CharSequence> extends GenericArrayParamBase<T[]> {
+        final List<Integer> lengths = new ArrayList<>();
+
+        @Override
+        public void handle(final T[] events) {
+            for (final T event : events) {
+                event.run();
+                lengths.add(event.length());
+            }
+        }
+    }
+
+    @Test
+    void register_whenNonRawUnannotatedOverrideErasesAnnotatedIntersectionMethod_preservesBounds(@TempDir final Path directory) throws Exception {
+        final Path classes = compileErasedIntersectionFixtures(directory);
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { classes.toUri().toURL() }, getClass().getClassLoader())) {
+            final Class<?> implType = loader.loadClass("com.landawn.abacus.eventbus.ErasedIntersectionFixtures$ErasedIntersectionImpl");
+            final Object impl = implType.getConstructor().newInstance();
+            final EventBus bus = EventBus.create().register(impl);
+
+            final Runnable onlyRunnable = () -> {
+            };
+            final RunnableCharSequence both = new RunnableCharSequence("ok");
+
+            assertFalse(bus.hasSubscribers(onlyRunnable.getClass()));
+            assertTrue(bus.hasSubscribers(RunnableCharSequence.class));
+
+            bus.post(onlyRunnable).post(both);
+            assertEquals(List.of(both), implType.getField("events").get(impl));
+        }
+    }
+
+    public interface AnnotatedIntersectionContract {
+        @Subscribe
+        <T extends Runnable & CharSequence> void handle(T event);
+    }
+
+    @Test
+    void register_whenUnrelatedRawIntermediateSuperclassInheritsErasedIntersectionImpl_preservesBounds(@TempDir final Path directory) throws Exception {
+        final Path classes = compileErasedIntersectionFixtures(directory);
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { classes.toUri().toURL() }, getClass().getClassLoader())) {
+            final Runnable onlyRunnable = () -> {
+            };
+            final RunnableCharSequence both = new RunnableCharSequence("ok");
+
+            final Class<?> paramType = loader.loadClass("com.landawn.abacus.eventbus.ErasedIntersectionFixtures$ParameterizedIntersectionChild");
+            final Object paramChild = paramType.getConstructor().newInstance();
+            final EventBus paramBus = EventBus.create().register(paramChild);
+            assertFalse(paramBus.hasSubscribers(onlyRunnable.getClass()));
+            assertTrue(paramBus.hasSubscribers(RunnableCharSequence.class));
+            paramBus.post(onlyRunnable).post(both);
+            assertEquals(List.of(both), paramType.getField("events").get(paramChild));
+
+            final Class<?> rawType = loader.loadClass("com.landawn.abacus.eventbus.ErasedIntersectionFixtures$RawIntersectionChild");
+            final Object rawChild = rawType.getConstructor().newInstance();
+            final EventBus rawBus = EventBus.create().register(rawChild);
+            assertFalse(rawBus.hasSubscribers(onlyRunnable.getClass()));
+            assertTrue(rawBus.hasSubscribers(RunnableCharSequence.class));
+            rawBus.post(onlyRunnable).post(both);
+            assertEquals(List.of(both), rawType.getField("events").get(rawChild));
+        }
+    }
+
+    /**
+     * Compiles fixtures that override {@code <T extends Runnable & CharSequence> void handle(T)} with
+     * {@code void handle(Runnable)} via {@code javac} (permitted by JLS 8.4.2, but rejected at compile time
+     * by Eclipse JDT).
+     */
+    private static Path compileErasedIntersectionFixtures(final Path directory) throws Exception {
+        final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler, "This test requires a JDK");
+
+        final Path sourceDir = Files.createDirectories(directory.resolve("src/com/landawn/abacus/eventbus"));
+        final Path sourceFile = sourceDir.resolve("ErasedIntersectionFixtures.java");
+        Files.writeString(sourceFile, """
+                package com.landawn.abacus.eventbus;
+
+                import java.util.ArrayList;
+                import java.util.List;
+
+                public final class ErasedIntersectionFixtures {
+                    public static final class ErasedIntersectionImpl implements EventBusDiscoveryRegressionTest.AnnotatedIntersectionContract {
+                        public final List<Runnable> events = new ArrayList<>();
+
+                        @Override
+                        public void handle(final Runnable event) {
+                            events.add(event);
+                        }
+                    }
+
+                    public static class GenericIntersectionMid<X> implements EventBusDiscoveryRegressionTest.AnnotatedIntersectionContract {
+                        public final List<Runnable> events = new ArrayList<>();
+
+                        @Override
+                        public void handle(final Runnable event) {
+                            events.add(event);
+                        }
+                    }
+
+                    public static final class ParameterizedIntersectionChild extends GenericIntersectionMid<String> {
+                    }
+
+                    @SuppressWarnings("rawtypes")
+                    public static final class RawIntersectionChild extends GenericIntersectionMid {
+                    }
+                }
+                """);
+
+        final Path classes = Files.createDirectories(directory.resolve("classes"));
+        final String classpath = String.join(File.pathSeparator,
+                Path.of(EventBusDiscoveryRegressionTest.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString(),
+                Path.of(EventBus.class.getProtectionDomain().getCodeSource().getLocation().toURI()).toString(),
+                System.getProperty("surefire.test.class.path", System.getProperty("java.class.path")));
+        assertEquals(0, compiler.run(null, null, null, "-nowarn", "-classpath", classpath, "-d", classes.toString(), sourceFile.toString()));
+        return classes;
+    }
+
+    @Test
+    void register_whenRawIntermediateOverridesGenericIntersectionBase_widensConsistentlyAcrossSubclasses() {
+        final Runnable onlyRunnable = () -> {
+        };
+        final RunnableCharSequence both = new RunnableCharSequence("ok");
+
+        final ParameterizedChildOfRawMid paramChild = new ParameterizedChildOfRawMid();
+        final EventBus paramBus = EventBus.create().register(paramChild);
+        assertTrue(paramBus.hasSubscribers(onlyRunnable.getClass()));
+        paramBus.post(onlyRunnable).post(both);
+        assertEquals(List.of(onlyRunnable, both), paramChild.events);
+
+        final RawChildOfRawMid rawChild = new RawChildOfRawMid();
+        final EventBus rawBus = EventBus.create().register(rawChild);
+        assertTrue(rawBus.hasSubscribers(onlyRunnable.getClass()));
+        rawBus.post(onlyRunnable).post(both);
+        assertEquals(List.of(onlyRunnable, both), rawChild.events);
+    }
+
+    interface GenericIntersectionBase<T extends Runnable & CharSequence> {
+        @Subscribe
+        void handle(T event);
+    }
+
+    @SuppressWarnings("rawtypes")
+    static class RawIntersectionMid<X> implements GenericIntersectionBase {
+        final List<Runnable> events = new ArrayList<>();
+
+        @Override
+        public void handle(final Runnable event) {
+            events.add(event);
+        }
+    }
+
+    static final class ParameterizedChildOfRawMid extends RawIntersectionMid<String> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    static final class RawChildOfRawMid extends RawIntersectionMid {
     }
 }

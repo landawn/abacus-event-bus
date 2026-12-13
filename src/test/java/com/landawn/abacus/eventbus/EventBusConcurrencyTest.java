@@ -589,4 +589,26 @@ public class EventBusConcurrencyTest extends TestBase {
         assertFalse(member.isAlive());
         assertEquals(fromPlatformThread, fromVirtualGroupMember.get());
     }
+
+    @Test
+    void register_whenObservingSubscriberCountConcurrently_hasConsistentSnapshots() throws InterruptedException {
+        for (int round = 0; round < 2_000; round++) {
+            final EventBus bus = EventBus.create();
+            final Object subscriber = new Object() {
+                @Subscribe
+                public void on(final String event) {
+                }
+            };
+            // Warm empty snapshots before racing registration against lock-free reads.
+            assertFalse(bus.hasAnySubscribers(String.class));
+            assertFalse(bus.hasSubscribers(String.class));
+
+            runConcurrently(() -> bus.register(subscriber), () -> {
+                if (bus.countOfSubscribers() == 1) {
+                    assertTrue(bus.hasAnySubscribers(String.class), "countOfSubscribers() == 1 must never precede hasAnySubscribers()");
+                    assertTrue(bus.hasSubscribers(String.class), "countOfSubscribers() == 1 must never precede hasSubscribers()");
+                }
+            });
+        }
+    }
 }

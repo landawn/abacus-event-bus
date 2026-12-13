@@ -38,14 +38,14 @@ public class EventBusReservationTest extends TestBase {
         final EventBus bus = EventBus.create("accepted-queued-tasks", queued::add);
         final DeduplicatedHandler subscriber = new DeduplicatedHandler();
         final EventBus.SubIdentifier identifier = asyncIdentifier(subscriber);
-        final java.lang.reflect.Field current = EventBus.SubIdentifier.class.getDeclaredField("currentReservation");
+        final java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
         current.setAccessible(true);
         final java.lang.reflect.Field previous = current.getType().getDeclaredField("previous");
         previous.setAccessible(true);
 
         for (final String event : List.of("first", "second", "third")) {
             bus.dispatch(identifier, event);
-            assertNull(previous.get(current.get(identifier)), "successful submission must not retain older event history");
+            assertNull(previous.get(current.get(identifier.filterState)), "successful submission must not retain older event history");
         }
         bus.dispatch(identifier, "third");
         assertEquals(3, queued.size(), "successful submission must commit deduplication before task execution");
@@ -86,7 +86,7 @@ public class EventBusReservationTest extends TestBase {
     @ParameterizedTest
     @MethodSource("allExecutorFailures")
     void dispatch_whenExecutorFailsRepeatedly_discardsReservationHistory(Throwable expected) throws Exception {
-        final java.lang.reflect.Field current = EventBus.SubIdentifier.class.getDeclaredField("currentReservation");
+        final java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
         current.setAccessible(true);
 
         final AtomicInteger offered = new AtomicInteger();
@@ -99,8 +99,8 @@ public class EventBusReservationTest extends TestBase {
 
         for (int i = 0; i < 128; i++) {
             assertSame(expected, assertThrows(Throwable.class, () -> bus.dispatch(identifier, "retry")));
-            assertNull(current.get(identifier), "failed submissions must release their entire reservation history without a successful retry");
-            assertNull(identifier.previousEvent, "a failed submission must not retain its event");
+            assertNull(current.get(identifier.filterState), "failed submissions must release their entire reservation history without a successful retry");
+            assertNull(identifier.filterState.previousEvent, "a failed submission must not retain its event");
         }
 
         assertEquals(128, offered.get());
@@ -222,7 +222,7 @@ public class EventBusReservationTest extends TestBase {
         committed.setAccessible(true);
         rejected.setAccessible(true);
 
-        for (final String name : List.of("INTERVAL", "DUPLICATE", "UNFILTERED", "SYNCHRONOUS")) {
+        for (final String name : List.of("INTERVAL", "DUPLICATE", "SYNCHRONOUS")) {
             final java.lang.reflect.Field field = reservationClass.getDeclaredField(name);
             field.setAccessible(true);
             final Object reservation = field.get(null);
@@ -249,7 +249,7 @@ public class EventBusReservationTest extends TestBase {
         Class<?> reservationType = reserve.getReturnType();
         Method commit = EventBus.SubIdentifier.class.getDeclaredMethod("commit", reservationType);
         Method release = EventBus.SubIdentifier.class.getDeclaredMethod("release", reservationType);
-        java.lang.reflect.Field current = EventBus.SubIdentifier.class.getDeclaredField("currentReservation");
+        java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
         java.lang.reflect.Field committed = reservationType.getDeclaredField("committed");
         java.lang.reflect.Field rejected = reservationType.getDeclaredField("rejected");
         current.setAccessible(true);
@@ -263,16 +263,16 @@ public class EventBusReservationTest extends TestBase {
         release.invoke(identifier, failed);
         commit.invoke(identifier, failed);
 
-        assertSame(accepted, current.get(identifier));
-        assertEquals("accepted", identifier.previousEvent);
+        assertSame(accepted, current.get(identifier.filterState));
+        assertEquals("accepted", identifier.filterState.previousEvent);
         assertTrue(committed.getBoolean(accepted));
         assertTrue(rejected.getBoolean(failed));
         assertFalse(committed.getBoolean(failed), "A late commit must not revive a rejected reservation");
 
         Object retry = reserve.invoke(identifier, "rejected", false);
         commit.invoke(identifier, retry);
-        assertSame(retry, current.get(identifier));
-        assertEquals("rejected", identifier.previousEvent);
+        assertSame(retry, current.get(identifier.filterState));
+        assertEquals("rejected", identifier.filterState.previousEvent);
         assertTrue(committed.getBoolean(retry));
     }
 
@@ -323,7 +323,7 @@ public class EventBusReservationTest extends TestBase {
         final Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
         reserve.setAccessible(true);
         final Method release = EventBus.SubIdentifier.class.getDeclaredMethod("release", reserve.getReturnType());
-        final java.lang.reflect.Field current = EventBus.SubIdentifier.class.getDeclaredField("currentReservation");
+        final java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
         final java.lang.reflect.Field previous = reserve.getReturnType().getDeclaredField("previous");
         current.setAccessible(true);
         previous.setAccessible(true);
@@ -335,14 +335,14 @@ public class EventBusReservationTest extends TestBase {
             older = newer;
         }
 
-        final Object pending = current.get(identifier);
+        final Object pending = current.get(identifier.filterState);
         assertSame(older, pending);
         assertNull(previous.get(pending), "a rejected predecessor must not stay linked behind a pending submission");
-        assertEquals("event-64", identifier.previousEvent);
+        assertEquals("event-64", identifier.filterState.previousEvent);
 
         release.invoke(identifier, pending);
-        assertNull(current.get(identifier));
-        assertNull(identifier.previousEvent);
+        assertNull(current.get(identifier.filterState));
+        assertNull(identifier.filterState.previousEvent);
     }
 
     @ParameterizedTest(name = "commitImmediately={0}")
@@ -369,7 +369,7 @@ public class EventBusReservationTest extends TestBase {
         // The executor may keep the middle submission alive after the older one has failed.
         assertNull(previous.get(pending), "A pending task must not retain a rejected event behind a newer commit");
         assertTrue((boolean) commit.invoke(identifier, pending), "The pending task may still run");
-        assertEquals("latest", identifier.previousEvent);
+        assertEquals("latest", identifier.filterState.previousEvent);
     }
 
     @Test
@@ -379,7 +379,7 @@ public class EventBusReservationTest extends TestBase {
         final Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
         reserve.setAccessible(true);
         final Method release = EventBus.SubIdentifier.class.getDeclaredMethod("release", reserve.getReturnType());
-        final java.lang.reflect.Field current = EventBus.SubIdentifier.class.getDeclaredField("currentReservation");
+        final java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
         final java.lang.reflect.Field previous = reserve.getReturnType().getDeclaredField("previous");
         final java.lang.reflect.Field committed = reserve.getReturnType().getDeclaredField("committed");
         current.setAccessible(true);
@@ -389,12 +389,12 @@ public class EventBusReservationTest extends TestBase {
 
         EventBus.create().deliver(identifier, "synchronous");
 
-        final Object synchronous = current.get(identifier);
+        final Object synchronous = current.get(identifier.filterState);
         assertTrue(committed.getBoolean(synchronous), "a synchronous attempt is permanent as soon as it is reserved");
         assertNull(previous.get(synchronous), "a permanent reservation keeps no history");
         release.invoke(identifier, pending);
-        assertSame(synchronous, current.get(identifier), "an older failed submission must not roll back a delivered event");
-        assertEquals("synchronous", identifier.previousEvent);
+        assertSame(synchronous, current.get(identifier.filterState), "an older failed submission must not roll back a delivered event");
+        assertEquals("synchronous", identifier.filterState.previousEvent);
         assertEquals(List.of("synchronous"), subscriber.received);
     }
 
@@ -414,7 +414,7 @@ public class EventBusReservationTest extends TestBase {
         RetimingEvent first = new RetimingEvent(identifier);
         Object acceptedReservation = reserve.invoke(identifier, first, false);
         assertTrue(accepted.getBoolean(acceptedReservation));
-        assertSame(first, identifier.previousEvent);
+        assertSame(first, identifier.filterState.previousEvent);
 
         // The first check must see an expired interval. equals() then moves the accepted timestamp to now,
         // which is what the recheck after equality is there to notice.
@@ -423,7 +423,7 @@ public class EventBusReservationTest extends TestBase {
 
         assertSame(interval.get(null), suppressed);
         assertFalse(accepted.getBoolean(suppressed));
-        assertSame(first, identifier.previousEvent, "A suppressed event must not replace the accepted one");
+        assertSame(first, identifier.filterState.previousEvent, "A suppressed event must not replace the accepted one");
     }
 
     public static class ThrottledHandler {
@@ -587,8 +587,8 @@ public class EventBusReservationTest extends TestBase {
         assertFalse(posting[0].isAlive());
         assertFalse(posting[1].isAlive());
         assertNull(failure.get());
-        assertEquals(priorAcceptedTime, identifier.lastPostTimeNanos, "both rejections must restore the prior accepted timestamp exactly");
-        assertTrue(identifier.hasPosted, "rejection must not erase the earlier accepted delivery");
+        assertEquals(priorAcceptedTime, identifier.filterState.lastPostTimeNanos, "both rejections must restore the prior accepted timestamp exactly");
+        assertTrue(identifier.filterState.hasPosted, "rejection must not erase the earlier accepted delivery");
         assertTrue(identifier.isWithinPostInterval(priorAcceptedTime + TimeUnit.MILLISECONDS.toNanos(199)));
         assertFalse(identifier.isWithinPostInterval(priorAcceptedTime + TimeUnit.MILLISECONDS.toNanos(200)));
         bus.dispatch(identifier, "retry");

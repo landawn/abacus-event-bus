@@ -48,6 +48,16 @@ public class EventBusSubIdentifierTest extends TestBase {
         assertNotEquals(bound, boundOtherInstance);
         assertNotEquals(bound, boundOtherMode);
         assertTrue(bound.toString().contains("on"));
+        assertTrue(bound.toString().contains("intervalMillis="));
+        assertTrue(bound.filterState == null, "Unfiltered handlers must not allocate FilterState");
+
+        Method zeroInterval = Handler.class.getMethod("zeroInterval", String.class);
+        Method negativeInterval = Handler.class.getMethod("negativeInterval", String.class);
+        EventBus.SubIdentifier zeroSub = new EventBus.SubIdentifier(zeroInterval, String.class);
+        EventBus.SubIdentifier negSub = new EventBus.SubIdentifier(negativeInterval, String.class);
+        assertEquals(0L, zeroSub.intervalMillis);
+        assertEquals(0L, negSub.intervalMillis);
+        assertTrue(negSub.filterState == null, "Non-positive intervalMillis disables throttling without FilterState");
 
         Method genericOn = Subscriber.class.getMethod("on", Object.class);
         EventBus.SubIdentifier strings = new EventBus.SubIdentifier(genericOn, String.class);
@@ -84,6 +94,14 @@ public class EventBusSubIdentifierTest extends TestBase {
         }
 
         public void other(String event) {
+        }
+
+        @Subscribe(intervalMillis = 0)
+        public void zeroInterval(String event) {
+        }
+
+        @Subscribe(intervalMillis = -5)
+        public void negativeInterval(String event) {
         }
     }
 }

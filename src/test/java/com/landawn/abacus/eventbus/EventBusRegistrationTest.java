@@ -122,7 +122,7 @@ public class EventBusRegistrationTest extends TestBase {
     void register_whenNamedObjectSubscriberHasNoId_rejectsUntilIdProvided() {
         final NamedObjectSubscriber subscriber = new NamedObjectSubscriber();
 
-        assertThrows(IllegalStateException.class, () -> eventBus.register(subscriber));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
 
         eventBus.register(subscriber, "named-object");
         eventBus.post("named-object", "hello");
@@ -162,9 +162,63 @@ public class EventBusRegistrationTest extends TestBase {
     }
 
     @Test
-    void register_whenOnlyAnnotatedMethodIsPrivate_reportsNoSubscriberMethod() {
+    void register_whenOnlyAnnotatedMethodIsPrivate_rejectsNonPublicSubscriberMethod() {
         final IllegalArgumentException e = assertThrows(IllegalArgumentException.class, () -> eventBus.register(new PrivateOnlyAnnotatedSubscriber()));
-        assertTrue(e.getMessage().startsWith("No subscriber method found"), e.getMessage());
+        assertTrue(e.getMessage().contains("must be public"), e.getMessage());
+    }
+
+    @Test
+    void register_whenNonPublicAnnotatedMethodCoexistsWithPublicHandler_rejectsRegistration() {
+        class PackagePrivateHandler {
+            @Subscribe
+            public void valid(String event) {
+            }
+
+            @Subscribe
+            void forgottenPublic(Integer event) {
+            }
+        }
+        class ProtectedHandler {
+            @Subscribe
+            protected void onEvent(String event) {
+            }
+        }
+
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> eventBus.register(new PackagePrivateHandler())).getMessage().contains("must be public"));
+        assertTrue(assertThrows(IllegalArgumentException.class, () -> eventBus.register(new ProtectedHandler())).getMessage().contains("must be public"));
+        assertEquals(0, eventBus.countOfSubscribers());
+    }
+
+    @Test
+    void register_whenInterfaceDeclaresPrivateAnnotatedHelper_ignoresPrivateInterfaceMethod() {
+        List<String> received = new ArrayList<>();
+        PrivateInterfaceHelperSubscriber subscriber = received::add;
+
+        eventBus.register(subscriber).post("delivered");
+
+        assertEquals(List.of("delivered"), received);
+    }
+
+    @Test
+    void register_whenTypedLambdaOrMethodReferencePassedDirectly_compilesAndDelivers() {
+        List<String> fromLambda = new ArrayList<>();
+        List<String> fromMethodRef = new ArrayList<>();
+        java.util.function.Consumer<String> sink = fromMethodRef::add;
+
+        eventBus.register((String s) -> fromLambda.add(s), "typed");
+        eventBus.register(sink::accept, "typed", ThreadMode.DEFAULT);
+        eventBus.post("typed", "hello");
+
+        assertEquals(List.of("hello"), fromLambda);
+        assertEquals(List.of("hello"), fromMethodRef);
+    }
+
+    @Test
+    void unregister_whenNull_isNoOpAndReturnsBus() {
+        StringSubscriber registered = new StringSubscriber();
+        eventBus.register(registered);
+        assertSame(eventBus, eventBus.unregister(null));
+        assertEquals(1, eventBus.countOfSubscribers());
     }
 
     @ParameterizedTest(name = "parameterCount={0}")
@@ -194,8 +248,8 @@ public class EventBusRegistrationTest extends TestBase {
         Subscriber<String> subscriber = event -> {
         };
 
-        assertThrows(IllegalStateException.class, () -> eventBus.register(subscriber, eventId));
-        assertThrows(IllegalStateException.class, () -> eventBus.register(subscriber, eventId, ThreadMode.DEFAULT));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber, eventId));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber, eventId, ThreadMode.DEFAULT));
         assertEquals(0, eventBus.countOfSubscribers());
     }
 
@@ -204,7 +258,7 @@ public class EventBusRegistrationTest extends TestBase {
         List<String> received = new ArrayList<>();
         Subscriber<String> subscriber = received::add;
 
-        assertThrows(IllegalStateException.class, () -> eventBus.register(subscriber));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
         eventBus.register(subscriber, "required");
         eventBus.post("required", "value");
         assertEquals(List.of("value"), received);
@@ -216,7 +270,7 @@ public class EventBusRegistrationTest extends TestBase {
         Subscriber<String> subscriber = received::add;
         eventBus.register(subscriber, "existing");
 
-        assertThrows(IllegalStateException.class, () -> eventBus.register(subscriber));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
 
         assertEquals(List.of(subscriber), eventBus.allSubscribers());
         assertEquals(List.of(subscriber), eventBus.subscribers("existing", String.class));
@@ -356,6 +410,13 @@ public class EventBusRegistrationTest extends TestBase {
     public static class PrivateOnlyAnnotatedSubscriber {
         @Subscribe
         private void onEvent(String event) {
+        }
+    }
+
+    interface PrivateInterfaceHelperSubscriber extends Subscriber<String> {
+        @Subscribe
+        private void helper(String event) {
+            throw new AssertionError("Private interface methods are never inherited");
         }
     }
 

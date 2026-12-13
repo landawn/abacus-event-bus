@@ -48,10 +48,11 @@ import com.landawn.abacus.util.ThreadMode;
  * A {@link Subscriber} implementation can annotate its {@link Subscriber#on(Object) on}
  * method to configure the same options.</p>
  *
- * <p>Registration throws {@link IllegalArgumentException} for annotated static class methods of
- * any visibility and for annotated public instance methods with zero or multiple parameters.
- * It ignores static interface methods and non-public instance methods. Each matching method on
- * the same subscriber receives a separate delivery, even if their event types overlap.</p>
+ * <p>Registration throws {@link IllegalArgumentException} for annotated static or non-public class
+ * methods, for annotated public instance methods with zero or multiple parameters, and for
+ * unsupported {@link #threadMode()} values. It ignores static and private interface methods. Each
+ * matching method on the same subscriber receives a separate delivery, even if their event types
+ * overlap.</p>
  *
  * <p>Each registered handler has its own {@link #intervalMillis() interval} and
  * {@link #deduplicate() duplicate} history. The bus checks these filters on the posting thread
@@ -60,10 +61,12 @@ import com.landawn.abacus.util.ThreadMode;
  * resets its history. Accepted callbacks can overlap or run out of order.</p>
  *
  * <p>A callback that throws still counts as an attempt. If submission throws before delivery
- * begins, the bus rolls back the filter history for that attempt. Other posts can be suppressed
- * while submission is in progress. The bus does not retry them after a rejection. A task the
- * executor silently discards still counts. See {@link EventBus#post(String, Object)} for tasks
- * that run after a submission failure.</p>
+ * begins, the bus rolls back the filter history for that attempt. While submission is in progress,
+ * concurrent posts observe the speculative state: other posts may be suppressed and are not retried
+ * after a rejection, and with {@link #deduplicate()} an event equal to the last committed event can
+ * be admitted if a concurrent intervening submission is later rejected. A task the executor silently
+ * discards still counts. See {@link EventBus#post(String, Object)} for tasks that run after a
+ * submission failure.</p>
  *
  * @see EventBus#register(Object, String, ThreadMode)
  * @see Subscriber
@@ -79,7 +82,7 @@ public @interface Subscribe {
      * {@link ThreadMode#THREAD_POOL_EXECUTOR} submits it to the bus's executor. The default executor uses
      * background threads. A custom executor may run the handler inline.
      *
-     * <p>A non-null thread mode supplied at registration overrides this setting for every handler
+     * <p>A non-{@code null} thread mode supplied at registration overrides this setting for every handler
      * on that subscriber.</p>
      *
      * @return the delivery mode
@@ -89,8 +92,8 @@ public @interface Subscribe {
 
     /**
      * Requires the event's runtime class to equal the resolved parameter type. By default the handler
-     * also accepts subtypes. Primitive parameters match their wrappers, and parameterized types match
-     * their raw class. For example, a strict {@code int} handler accepts {@link Integer} events,
+     * also accepts subtypes. Primitive value parameters match their wrappers, and parameterized types
+     * match their raw class. For example, a strict {@code int} handler accepts {@link Integer} events,
      * while a strict {@link Number} handler can never match because {@code Number} is abstract.
      *
      * @return {@code true} for exact class matching
@@ -103,10 +106,10 @@ public @interface Subscribe {
      * throttling and deduplication settings.
      *
      * <p>{@link EventBus#postSticky(String, Object) postSticky} considers all matching handlers for
-     * live delivery, including those with {@code sticky = false}. The bus retains events by identity
-     * until removed. Reposting the same instance on the same ID leaves an ongoing replay intact.
-     * Moving it to another ID or removing it skips any replay still awaiting selection. Callbacks
-     * already selected or queued can still run.</p>
+     * live delivery, including those with {@code sticky = false}. Each channel retains events by
+     * identity until removed. Reposting the same instance on the same ID leaves an ongoing replay
+     * intact. Removing it from that ID skips any replay still awaiting selection, even if the same
+     * instance is reposted later. Callbacks already selected or queued can still run.</p>
      *
      * @return {@code true} to replay retained events on registration
      * @see EventBus#removeStickyEvent(String, Object)
@@ -115,9 +118,9 @@ public @interface Subscribe {
 
     /**
      * Selects events posted with this exact, case-sensitive ID. The empty string matches only posts
-     * without an ID, including those with a null or empty ID. Whitespace is significant.
+     * without an ID, including those with a {@code null} or empty ID. Whitespace is significant.
      * A non-empty ID supplied at registration overrides this setting for every handler on the
-     * subscriber. A null or empty registration ID preserves the annotated ID.
+     * subscriber. A {@code null} or empty registration ID preserves the annotated ID.
      *
      * @return the event ID, or the empty string for unqualified posts
      * @see EventBus#hasSubscribers(String, Class)
@@ -141,7 +144,9 @@ public @interface Subscribe {
      *
      * <p>For distinct instances the bus tests {@code incoming.equals(previous)}. The comparison
      * runs outside the handler lock and can repeat if a concurrent or reentrant post changes
-     * the previous event. If the comparison throws an exception, the bus logs it and skips this
+     * the previous event. With asynchronous delivery, a concurrent post arriving while an
+     * intervening submission is still in flight can be admitted even if that intervening submission
+     * is subsequently rejected. If the comparison throws an exception, the bus logs it and skips this
      * handler without recording the incoming event.
      * An {@link Error} from the comparison propagates to the caller and stops the remaining deliveries.</p>
      *

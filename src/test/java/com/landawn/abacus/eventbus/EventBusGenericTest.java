@@ -170,8 +170,10 @@ public class EventBusGenericTest extends TestBase {
         final EventBus bus = EventBus.create();
         final AnnotatedStrings handler = new AnnotatedStrings();
         bus.register(handler);
-        assertFalse(bus.hasSubscribers(String.class));
-        assertTrue(bus.hasSubscribers(CharSequence.class));
+        assertFalse(bus.hasAnySubscribers(String.class));
+        assertTrue(bus.hasAnySubscribers(CharSequence.class));
+        assertTrue(bus.hasSubscribers("inherited", CharSequence.class));
+        assertFalse(bus.hasSubscribers(CharSequence.class));
         assertEquals(List.of(handler), bus.subscribers("inherited", CharSequence.class));
     }
 

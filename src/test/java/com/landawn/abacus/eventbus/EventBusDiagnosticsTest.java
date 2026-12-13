@@ -6,7 +6,6 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
@@ -61,9 +60,7 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertEquals(1, healthy.events.size());
             assertSame(event, healthy.events.get(0));
             assertTrue(logs.stream().anyMatch(log -> log.getMessage().getFormattedMessage().contains(ThrowingText.class.getName() + "@")));
-            assertTrue(logs.stream()
-                    .anyMatch(log -> log.getThrown() != null && log.getThrown().getCause() != null
-                            && "original handler failure".equals(log.getThrown().getCause().getMessage())));
+            assertTrue(logs.stream().anyMatch(log -> log.getThrown() != null && "original handler failure".equals(log.getThrown().getMessage())));
         });
     }
 
@@ -380,7 +377,34 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertDoesNotThrow(() -> bus.post("id", "event"));
 
             assertEquals(List.of("event"), received);
-            assertTrue(logs.stream().anyMatch(log -> log.getThrown() instanceof InvocationTargetException && log.getThrown().getCause() == failure));
+            assertTrue(logs.stream().anyMatch(log -> log.getThrown() == failure));
+        });
+    }
+
+    @Test
+    void register_whenSynchronousStickyDeduplicationThrows_logsStickyFailureWithEventId() {
+        withLogs(Level.INFO, logs -> {
+            EventBus bus = EventBus.create();
+            BrokenEquality first = new BrokenEquality("first");
+            BrokenEquality second = new BrokenEquality("second");
+            // Replay order is unspecified: whichever replays first has no previousEvent and succeeds;
+            // whichever replays second calls incoming.equals(previous) and fails deterministically.
+            bus.postSticky("sticky-id", first).postSticky("sticky-id", second);
+
+            List<BrokenEquality> received = new ArrayList<>();
+            Object subscriber = new Object() {
+                @Subscribe(eventId = "sticky-id", sticky = true, deduplicate = true)
+                public void onEvent(BrokenEquality event) {
+                    received.add(event);
+                }
+            };
+
+            assertDoesNotThrow(() -> bus.register(subscriber));
+            assertEquals(1, received.size());
+            Throwable expectedFailure = received.get(0) == first ? second.failure : first.failure;
+            assertTrue(logs.stream()
+                    .anyMatch(log -> log.getMessage().getFormattedMessage().contains("Failed to post sticky event:")
+                            && log.getMessage().getFormattedMessage().contains("with eventId: sticky-id") && log.getThrown() == expectedFailure));
         });
     }
 }

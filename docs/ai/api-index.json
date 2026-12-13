@@ -2,10 +2,10 @@
   "library": {
     "name": "abacus-event-bus",
     "version": "1.1.2",
-    "generated_at": "2026-12-12",
+    "generated_at": "2026-12-13",
     "java_target": "21",
     "source": {
-      "git_sha": "7b641e859ae0a74e8dfdcc1eae28a3ecae0077fd"
+      "git_sha": "7239b928dbfc19c4cd6d594ff9b40ef134e3c218"
     }
   },
   "packages": [
@@ -22,7 +22,7 @@
             "final"
           ],
           "annotations": [],
-          "javadoc_summary": "Routes events to Subscriber instances and public methods annotated with Subscribe.",
+          "javadoc_summary": "Routes events to Subscriber instances and public instance methods annotated with Subscribe.",
           "thread_safety": "thread-safe",
           "nullability": "unspecified",
           "permitted_subtypes": [],
@@ -52,13 +52,12 @@
                 "Callbacks should restore any thread state they change.",
                 "Applications requiring a particular thread context or lifecycle should supply their own executor through #create(String, Executor) and shut it down when the application stops.",
                 "When installed, a JVM shutdown hook keeps this library's class loader reachable until exit.",
-                "The bus attempts to install a hook on the first submission to the default executor and a separate hook when tracking a caller-supplied executor service.",
-                "An application that bundles this library and must be unloadable should deliver only synchronously or use a shared class loader for the library."
+                "An application that bundles this library and must be unloadable should deliver only synchronously, supply a plain Executor or ForkJoinPool#commonPool() via #create(String, Executor), or load the library from a shared class loader."
               ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "EventBus eventBus = EventBus.getDefault();\n eventBus.post(\"Hello World\");"
+                "EventBus bus = EventBus.getDefault();\n bus.post(\"Hello World\");"
               ],
               "see_also": []
             },
@@ -81,7 +80,7 @@
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "EventBus eventBus = EventBus.create();"
+                "EventBus bus = EventBus.create();"
               ],
               "see_also": []
             },
@@ -111,7 +110,7 @@
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "EventBus eventBus = EventBus.create(\"myEventBus\");"
+                "EventBus bus = EventBus.create(\"myEventBus\");"
               ],
               "see_also": []
             },
@@ -123,7 +122,7 @@
                 "static"
               ],
               "annotations": [],
-              "signature": "public static EventBus create(final String identifier, final Executor executor) throws IllegalArgumentException",
+              "signature": "public static EventBus create(final String identifier, final Executor executor)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
@@ -143,7 +142,7 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `executor` is `null`."
+                  "condition": "if `executor` is `null`"
                 }
               ],
               "javadoc_summary": "Creates a new `EventBus` instance with the specified identifier and executor.",
@@ -156,7 +155,7 @@
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "ExecutorService executor = Executors.newFixedThreadPool(4);\n EventBus eventBus = EventBus.create(\"myEventBus\", executor);"
+                "ExecutorService executor = Executors.newFixedThreadPool(4);\n EventBus bus = EventBus.create(\"myEventBus\", executor);"
               ],
               "see_also": []
             },
@@ -180,8 +179,28 @@
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "EventBus eventBus = EventBus.create(\"myBus\");\n String id = eventBus.identifier();   // returns \"myBus\""
+                "EventBus bus = EventBus.create(\"myBus\");\n String id = bus.identifier();   // returns \"myBus\""
               ],
+              "see_also": []
+            },
+            {
+              "name": "toString",
+              "kind": "instance",
+              "modifiers": [
+                "public"
+              ],
+              "annotations": [],
+              "signature": "@Override public String toString()",
+              "return_type": "String",
+              "type_params": [],
+              "params": [],
+              "throws": [],
+              "javadoc_summary": "Returns a short string representation of this bus including its #identifier().",
+              "returns": "a diagnostic string for this `EventBus`",
+              "contract": [],
+              "api_notes": [],
+              "implementation_notes": [],
+              "examples": [],
               "see_also": []
             },
             {
@@ -191,21 +210,21 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public List<Object> subscribers(final Class<?> eventType) throws IllegalArgumentException",
+              "signature": "public List<Object> subscribers(final Class<?> eventType)",
               "return_type": "List<Object>",
               "type_params": [],
               "params": [
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the proposed runtime type of an event",
+                  "javadoc": "the proposed runtime type of an event, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Returns subscribers with at least one handler for the given type and no effective event ID.",
@@ -223,27 +242,27 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public List<Object> subscribers(final String eventId, final Class<?> eventType) throws IllegalArgumentException",
+              "signature": "public List<Object> subscribers(final String eventId, final Class<?> eventType)",
               "return_type": "List<Object>",
               "type_params": [],
               "params": [
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to match, or null or empty for handlers without an ID",
+                  "javadoc": "the ID to match, or `null` or empty for handlers without an ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the proposed runtime type of an event",
+                  "javadoc": "the proposed runtime type of an event, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Returns subscribers whose handlers match the ID and accept the given type.",
@@ -303,31 +322,33 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public boolean hasSubscribers(final Class<?> eventType) throws IllegalArgumentException",
+              "signature": "public boolean hasSubscribers(final Class<?> eventType)",
               "return_type": "boolean",
               "type_params": [],
               "params": [
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the proposed runtime type of an event, with primitives treated as their wrappers",
+                  "javadoc": "the proposed runtime type of an event, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
-              "javadoc_summary": "Checks whether a handler on any event ID accepts the given type.",
-              "returns": "true if at least one handler accepts the type, regardless of ID",
+              "javadoc_summary": "Checks whether a handler without an event ID accepts the given type.",
+              "returns": "`true` if at least one unqualified handler accepts the type",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],
               "see_also": [
-                "#subscribers(String, Class)"
+                "#hasSubscribers(String, Class)",
+                "#hasAnySubscribers(Class)",
+                "#subscribers(Class)"
               ]
             },
             {
@@ -337,31 +358,31 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public boolean hasSubscribers(final String eventId, final Class<?> eventType) throws IllegalArgumentException",
+              "signature": "public boolean hasSubscribers(final String eventId, final Class<?> eventType)",
               "return_type": "boolean",
               "type_params": [],
               "params": [
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to match, or null or empty for handlers without an ID",
+                  "javadoc": "the ID to match, or `null` or empty for handlers without an ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the proposed runtime type of an event, with primitives treated as their wrappers",
+                  "javadoc": "the proposed runtime type of an event, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Checks for a handler matching both the event ID and type.",
-              "returns": "true if a handler on this ID accepts the type",
+              "returns": "`true` if a handler on this ID accepts the type",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
@@ -370,6 +391,43 @@
               ],
               "see_also": [
                 "#hasSubscribers(Class)",
+                "#hasAnySubscribers(Class)",
+                "#subscribers(String, Class)"
+              ]
+            },
+            {
+              "name": "hasAnySubscribers",
+              "kind": "instance",
+              "modifiers": [
+                "public"
+              ],
+              "annotations": [],
+              "signature": "public boolean hasAnySubscribers(final Class<?> eventType)",
+              "return_type": "boolean",
+              "type_params": [],
+              "params": [
+                {
+                  "name": "eventType",
+                  "type": "Class<?>",
+                  "javadoc": "the proposed runtime type of an event, with primitive value types treated as their wrappers",
+                  "nullability": "unspecified"
+                }
+              ],
+              "throws": [
+                {
+                  "type": "java.lang.IllegalArgumentException",
+                  "condition": "if `eventType` is `null`"
+                }
+              ],
+              "javadoc_summary": "Checks whether a handler on any event ID accepts the given type.",
+              "returns": "`true` if at least one handler accepts the type, regardless of ID",
+              "contract": [],
+              "api_notes": [],
+              "implementation_notes": [],
+              "examples": [],
+              "see_also": [
+                "#hasSubscribers(Class)",
+                "#hasSubscribers(String, Class)",
                 "#subscribers(String, Class)"
               ]
             },
@@ -394,11 +452,11 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object`"
                 },
                 {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object`, requiring a non-empty event ID"
+                  "type": "java.lang.TypeNotPresentException",
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -442,11 +500,11 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty"
                 },
                 {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                  "type": "java.lang.TypeNotPresentException",
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -490,11 +548,11 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types, or the thread mode is unsupported"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object`, or `threadMode` is unsupported"
                 },
                 {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object`, requiring a non-empty event ID"
+                  "type": "java.lang.TypeNotPresentException",
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -544,11 +602,11 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types, or the thread mode is unsupported"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported"
                 },
                 {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                  "type": "java.lang.TypeNotPresentException",
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -558,12 +616,12 @@
               "javadoc_summary": "Registers an object by identity.",
               "returns": "this bus",
               "contract": [
-                "Removing an event or moving it to another ID before its turn skips that replay even if the same object is posted again."
+                "Removing an event from that channel before its turn skips that replay even if the same object is posted again."
               ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "eventBus.register(mySubscriber, \"userEvents\", ThreadMode.THREAD_POOL_EXECUTOR);"
+                "bus.register(mySubscriber, \"userEvents\", ThreadMode.THREAD_POOL_EXECUTOR);"
               ],
               "see_also": [
                 "#register(Object)"
@@ -576,13 +634,20 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus register(final Subscriber<?> subscriber, final String eventId)",
+              "signature": "public <E> EventBus register(final Subscriber<E> subscriber, final String eventId)",
               "return_type": "EventBus",
-              "type_params": [],
+              "type_params": [
+                {
+                  "name": "E",
+                  "bounds": [
+                    "java.lang.Object"
+                  ]
+                }
+              ],
               "params": [
                 {
                   "name": "subscriber",
-                  "type": "Subscriber<?>",
+                  "type": "Subscriber<E>",
                   "javadoc": "the subscriber to register",
                   "nullability": "unspecified"
                 },
@@ -596,11 +661,11 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types"
+                  "condition": "if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty"
                 },
                 {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                  "type": "java.lang.TypeNotPresentException",
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -613,7 +678,7 @@
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "Subscriber<String> listener = System.out::println;\n eventBus.register(listener, \"messages\");"
+                "bus.register((String message) -> System.out.println(message), \"messages\");"
               ],
               "see_also": [
                 "#register(Object, String, ThreadMode)"
@@ -626,13 +691,20 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus register(final Subscriber<?> subscriber, final String eventId, final ThreadMode threadMode)",
+              "signature": "public <E> EventBus register(final Subscriber<E> subscriber, final String eventId, final ThreadMode threadMode)",
               "return_type": "EventBus",
-              "type_params": [],
+              "type_params": [
+                {
+                  "name": "E",
+                  "bounds": [
+                    "java.lang.Object"
+                  ]
+                }
+              ],
               "params": [
                 {
                   "name": "subscriber",
-                  "type": "Subscriber<?>",
+                  "type": "Subscriber<E>",
                   "javadoc": "the subscriber to register",
                   "nullability": "unspecified"
                 },
@@ -652,11 +724,11 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types, or the thread mode is unsupported"
+                  "condition": "if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported"
                 },
                 {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                  "type": "java.lang.TypeNotPresentException",
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -707,7 +779,7 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus post(final Object event) throws IllegalArgumentException",
+              "signature": "public EventBus post(final Object event)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
@@ -721,7 +793,7 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the event is null"
+                  "condition": "if `event` is `null`"
                 }
               ],
               "javadoc_summary": "Posts to handlers without an event ID.",
@@ -739,14 +811,14 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus post(final String eventId, final Object event) throws IllegalArgumentException",
+              "signature": "public EventBus post(final String eventId, final Object event)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to match, or null or empty for handlers without an ID",
+                  "javadoc": "the ID to match, or `null` or empty for handlers without an ID",
                   "nullability": "unspecified"
                 },
                 {
@@ -759,7 +831,7 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the event is null"
+                  "condition": "if `event` is `null`"
                 }
               ],
               "javadoc_summary": "Posts the same event object to matching handlers in unspecified order.",
@@ -780,7 +852,7 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus postSticky(final Object event) throws IllegalArgumentException",
+              "signature": "public EventBus postSticky(final Object event)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
@@ -794,14 +866,12 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the event is null"
+                  "condition": "if `event` is `null`"
                 }
               ],
               "javadoc_summary": "Posts and retains an event without an ID.",
               "returns": "this bus",
-              "contract": [
-                "If this instance was previously retained under an ID, future replays use the unqualified channel."
-              ],
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],
@@ -814,14 +884,14 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus postSticky(final String eventId, final Object event) throws IllegalArgumentException",
+              "signature": "public EventBus postSticky(final String eventId, final Object event)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to associate with this instance, or null or empty for no ID",
+                  "javadoc": "the ID to associate with this instance, or `null` or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
@@ -834,10 +904,10 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the event is null"
+                  "condition": "if `event` is `null`"
                 }
               ],
-              "javadoc_summary": "Retains the original event and posts it to all matching handlers, including handlers that do not request replay.",
+              "javadoc_summary": "Retains the original event on the selected channel and posts it to all matching handlers, including handlers that do not request replay.",
               "returns": "this bus",
               "contract": [],
               "api_notes": [],
@@ -867,7 +937,7 @@
               ],
               "throws": [],
               "javadoc_summary": "Removes this instance if retained without an ID.",
-              "returns": "true if the event was removed",
+              "returns": "`true` if the event was removed, or `false` if `event` is `null` or not retained without an ID",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
@@ -888,7 +958,7 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to match, or null or empty for no ID",
+                  "javadoc": "the ID to match, or `null` or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
@@ -900,7 +970,7 @@
               ],
               "throws": [],
               "javadoc_summary": "Removes an event only if the same instance is retained under the given ID.",
-              "returns": "true if the event was removed, or false for null or an absent event",
+              "returns": "`true` if the event was removed, or `false` if `event` is `null` or not retained under the given ID",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
@@ -914,25 +984,25 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public boolean removeStickyEvents(final Class<?> eventType) throws IllegalArgumentException",
+              "signature": "public boolean removeStickyEvents(final Class<?> eventType)",
               "return_type": "boolean",
               "type_params": [],
               "params": [
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the type or supertype to remove, with primitives treated as their wrappers",
+                  "javadoc": "the type or supertype to remove, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the type is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Removes all retained events without an ID that match #stickyEvents(Class).",
-              "returns": "true if any event was removed",
+              "returns": "`true` if any event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
@@ -946,31 +1016,31 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public boolean removeStickyEvents(final String eventId, final Class<?> eventType) throws IllegalArgumentException",
+              "signature": "public boolean removeStickyEvents(final String eventId, final Class<?> eventType)",
               "return_type": "boolean",
               "type_params": [],
               "params": [
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to match, or null or empty for no ID",
+                  "javadoc": "the ID to match, or `null` or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the type or supertype to remove, with primitives treated as their wrappers",
+                  "javadoc": "the type or supertype to remove, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the type is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Removes all retained events matching #stickyEvents(String, Class).",
-              "returns": "true if any event was removed",
+              "returns": "`true` if any event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
@@ -990,7 +1060,7 @@
               "params": [],
               "throws": [],
               "javadoc_summary": "Clears all retained events across every ID.",
-              "returns": "true if any event was removed",
+              "returns": "`true` if any event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
@@ -1004,7 +1074,7 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public <T> List<T> stickyEvents(final Class<T> eventType) throws IllegalArgumentException",
+              "signature": "public <T> List<T> stickyEvents(final Class<T> eventType)",
               "return_type": "List<T>",
               "type_params": [
                 {
@@ -1018,14 +1088,14 @@
                 {
                   "name": "eventType",
                   "type": "Class<T>",
-                  "javadoc": "the type to match, with primitives treated as their wrappers",
+                  "javadoc": "the type to match, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the type is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Returns retained events of the given type or its subtypes without an ID.",
@@ -1043,7 +1113,7 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public <T> List<T> stickyEvents(final String eventId, final Class<T> eventType) throws IllegalArgumentException",
+              "signature": "public <T> List<T> stickyEvents(final String eventId, final Class<T> eventType)",
               "return_type": "List<T>",
               "type_params": [
                 {
@@ -1057,20 +1127,20 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the ID to match, or null or empty for no ID",
+                  "javadoc": "the ID to match, or `null` or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<T>",
-                  "javadoc": "the type to match, with primitives treated as their wrappers",
+                  "javadoc": "the type to match, with primitive value types treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if the type is null"
+                  "condition": "if `eventType` is `null`"
                 }
               ],
               "javadoc_summary": "Returns retained events matching the ID and assignable to the given type.",
@@ -1162,7 +1232,9 @@
               "throws": [],
               "javadoc_summary": "Requests replay of retained events matching this handler's type and effective event ID when the subscriber registers.",
               "returns": "`true` to replay retained events on registration",
-              "contract": [],
+              "contract": [
+                "Removing it from that ID skips any replay still awaiting selection, even if the same instance is reposted later."
+              ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],
@@ -1234,6 +1306,7 @@
               "contract": [
                 "For example, given `A, A, B, A`, the handler accepts `A, B, A` if throttling is disabled.",
                 "The comparison runs outside the handler lock and can repeat if a concurrent or reentrant post changes the previous event.",
+                "With asynchronous delivery, a concurrent post arriving while an intervening submission is still in flight can be admitted even if that intervening submission is subsequently rejected.",
                 "If the comparison throws an exception, the bus logs it and skips this handler without recording the incoming event."
               ],
               "api_notes": [],
@@ -1285,7 +1358,7 @@
                 {
                   "name": "event",
                   "type": "E",
-                  "javadoc": "the event, always non-null when delivered by the bus",
+                  "javadoc": "the event, always non-`null` when delivered by the bus",
                   "nullability": "unspecified"
                 }
               ],

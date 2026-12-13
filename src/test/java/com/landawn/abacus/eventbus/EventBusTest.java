@@ -48,6 +48,11 @@ public class EventBusTest extends TestBase {
     void create_whenNamed_preservesIdentifier() {
         EventBus bus = EventBus.create("myIdentifier");
         assertEquals("myIdentifier", bus.identifier());
+        assertEquals("EventBus{identifier=myIdentifier}", bus.toString());
+        // Deliberately uncast null to verify create(null) remains source-compatible and unambiguous.
+        EventBus nullNamed = EventBus.create(null);
+        assertEquals(null, nullNamed.identifier());
+        assertEquals("EventBus{identifier=null}", nullNamed.toString());
     }
 
     @Test
@@ -203,6 +208,7 @@ public class EventBusTest extends TestBase {
         assertThrows(IllegalArgumentException.class, () -> eventBus.subscribers((Class<?>) null));
         assertThrows(IllegalArgumentException.class, () -> eventBus.subscribers("id", null));
         assertThrows(IllegalArgumentException.class, () -> eventBus.hasSubscribers(null));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.hasAnySubscribers(null));
     }
 
     @Test
@@ -241,21 +247,23 @@ public class EventBusTest extends TestBase {
     }
 
     @Test
-    void hasSubscribers_whenTypeMatches_ignoresEventIdAndTracksRemoval() {
+    void hasSubscribers_andHasAnySubscribers_distinguishUnqualifiedAndAllChannels() {
         Object subscriber = new Object() {
             @Subscribe(eventId = "named")
             public void onEvent(CharSequence event) {
             }
         };
         assertFalse(eventBus.hasSubscribers(String.class));
+        assertFalse(eventBus.hasAnySubscribers(String.class));
         eventBus.register(subscriber);
 
-        assertTrue(eventBus.hasSubscribers(String.class));
-        assertTrue(eventBus.hasSubscribers(CharSequence.class));
-        assertFalse(eventBus.hasSubscribers(Integer.class));
+        assertFalse(eventBus.hasSubscribers(String.class), "Unqualified hasSubscribers must match unqualified subscribers()");
         assertTrue(eventBus.subscribers(String.class).isEmpty(), "The unqualified query still filters by event ID");
+        assertTrue(eventBus.hasAnySubscribers(String.class));
+        assertTrue(eventBus.hasAnySubscribers(CharSequence.class));
+        assertFalse(eventBus.hasAnySubscribers(Integer.class));
         eventBus.unregister(subscriber);
-        assertFalse(eventBus.hasSubscribers(String.class));
+        assertFalse(eventBus.hasAnySubscribers(String.class));
     }
 
     @Test

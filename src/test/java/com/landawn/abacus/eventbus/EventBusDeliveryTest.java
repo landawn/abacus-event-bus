@@ -95,7 +95,10 @@ public class EventBusDeliveryTest extends TestBase {
 
         bus.register((Subscriber<Object>) event -> {
         }, "all");
-        assertTrue(bus.hasSubscribers(Void.class));
+        assertTrue(bus.hasAnySubscribers(Void.class));
+        assertTrue(bus.hasSubscribers("all", Void.class));
+        assertFalse(bus.hasSubscribers(Void.class));
+        assertFalse(bus.hasAnySubscribers(void.class));
         assertFalse(bus.hasSubscribers(void.class));
         assertFalse(bus.hasSubscribers("all", void.class));
         assertTrue(bus.subscribers("all", void.class).isEmpty());

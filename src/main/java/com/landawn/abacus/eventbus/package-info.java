@@ -17,20 +17,23 @@
  * Use {@link EventBus#create()} for an independent bus or {@link EventBus#getDefault()} for the
  * shared default instance.
  *
- * <p>Register a {@link Subscriber} or an object with public methods annotated with {@link Subscribe}.
- * The bus routes each event by its runtime class and an optional event ID. Handlers without an ID
- * receive only posts without an ID. The bus tracks subscribers by identity, so keep the same instance
- * for {@link EventBus#unregister(Object)}. Use {@link EventBus#hasSubscribers(String, Class)}
- * to check one ID, passing null for a post without an ID. {@link EventBus#hasSubscribers(Class)}
- * checks all IDs.</p>
+ * <p>Register a {@link Subscriber} or an object with public instance methods annotated with
+ * {@link Subscribe}. The bus routes each event by its runtime class and an optional event ID.
+ * Handlers without an ID receive only posts without an ID. The bus tracks subscribers by identity,
+ * so keep the same instance for {@link EventBus#unregister(Object)}. Use
+ * {@link EventBus#hasSubscribers(Class)} to check unqualified handlers,
+ * {@link EventBus#hasSubscribers(String, Class)} to check a specific ID (passing {@code null} or an
+ * empty string for unqualified posts), and {@link EventBus#hasAnySubscribers(Class)} to check across
+ * all IDs.</p>
  *
  * <p>Handlers run synchronously by default. {@link Subscribe#threadMode()} controls executor delivery,
  * and {@link Subscribe#sticky()} requests replay of retained events. {@link Subscribe#strictEventType()},
  * {@link Subscribe#intervalMillis()} and {@link Subscribe#deduplicate()} restrict delivery per handler.</p>
  *
  * <p>The bus passes the original event object to each handler. A sticky post retains that object
- * until removal, even if no subscribers are registered. Use immutable payloads when possible
- * and keep the original instance for {@link EventBus#removeStickyEvent(String, Object)}.</p>
+ * on its channel until removal, even if no subscribers are registered. Distinct event IDs retain
+ * sticky events independently. Use immutable payloads when possible and keep the original instance
+ * for {@link EventBus#removeStickyEvent(String, Object)}.</p>
  *
  * <p>Concurrent posts can invoke the same handler concurrently. An executor may also run callbacks
  * concurrently and out of posting order even with a single publisher. The bus logs callback failures

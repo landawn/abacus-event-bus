@@ -147,7 +147,7 @@ bus.unregister(listener);
 
 Subscriber methods must be public, non-static, and accept exactly one parameter. Use `void` methods; return values are not used. Primitive parameters are matched through their boxed types, so an `int` handler can receive an `Integer` event.
 
-Registration ignores non-public annotated instance methods and static interface methods. It rejects annotated static class methods of any visibility, public annotated instance methods with the wrong number of parameters, and subscribers with no usable handlers.
+Registration ignores static and private interface methods. It rejects annotated static or non-public class methods, annotated public instance methods with the wrong number of parameters, unsupported thread modes, and subscribers with no usable handlers.
 
 ### Lambdas and method references
 
@@ -351,10 +351,10 @@ bus.unregister(listener);
 
 ### Retention and replay rules
 
-- Retention uses **event object identity**, not `equals()` or event class. Multiple distinct objects of the same class and ID are retained, including objects that compare equal.
-- Posting the same object again updates its retained ID and performs another live post. That object has only one retained entry, so reposting it under another ID moves its retained channel.
+- Retention uses **event object identity per channel**, not `equals()` or event class. Multiple distinct objects of the same class and ID are retained, including objects that compare equal.
+- Each channel (event ID, or the unqualified channel) retains events independently. Posting the same object (for example an enum constant or interned string) under a different ID retains it on that channel without evicting it from other channels.
 - Every retained event matching a sticky handler's ID and type is considered for replay. Replay uses that handler's thread mode, throttling, and deduplication settings.
-- Reposting an instance on the same ID can deliver both the live post and a replay still due from an earlier post. Removing it or moving it to another ID before its turn skips that earlier replay. Callbacks already selected or queued can still run.
+- Reposting an instance on the same ID can deliver both the live post and a replay still due from an earlier post. Removing it from that ID before its turn skips that earlier replay, even if the same object is reposted later. Callbacks already selected or queued can still run.
 - Replay order is unspecified. With throttling enabled, an initial replay can suppress other retained events considered immediately afterward.
 - Registration and a concurrent sticky post coordinate their delivery decisions to avoid duplicate delivery from both live posting and replay for that registration/post race. This is not a retry or durable-delivery guarantee.
 - Events remain retained until explicitly removed. There is no automatic expiration or latest-value-per-channel replacement. Unregistering a subscriber does not remove sticky events.
@@ -430,8 +430,9 @@ Filtering decisions are atomic under concurrency, but accepted callbacks can ove
 | `subscribers(eventId, eventType)` | Subscriber instances with at least one handler matching both that ID and type. |
 | `allSubscribers()` | All registered subscriber instances. |
 | `countOfSubscribers()` | Number of registered instances, not number of handler methods. |
-| `hasSubscribers(eventType)` | Whether any handler accepts that event type, **ignoring event IDs**. |
+| `hasSubscribers(eventType)` | Whether a handler on the unqualified channel accepts that event type. |
 | `hasSubscribers(eventId, eventType)` | Whether a handler accepts that type on a specific ID. Use `null` or `""` for posts without an ID. |
+| `hasAnySubscribers(eventType)` | Whether any handler on any event ID accepts that event type. |
 
 For example, `subscribers("orders", Integer.class)` includes a non-strict `Number` handler on `"orders"`, but excludes a strict `Number` handler. Each subscriber object appears at most once in a query result even if several of its methods match.
 
@@ -456,8 +457,8 @@ All signatures below are public. Factories are static; the remaining methods ope
 | `register(Object subscriber, String eventId)` | `EventBus` | Register with an optional ID override. |
 | `register(Object subscriber, ThreadMode threadMode)` | `EventBus` | Register with an optional delivery-mode override. |
 | `register(Object subscriber, String eventId, ThreadMode threadMode)` | `EventBus` | Register with both optional overrides. |
-| `register(Subscriber<?> subscriber, String eventId)` | `EventBus` | Functional-interface registration with an ID. |
-| `register(Subscriber<?> subscriber, String eventId, ThreadMode threadMode)` | `EventBus` | Functional-interface registration with an ID and mode. |
+| `<E> register(Subscriber<E> subscriber, String eventId)` | `EventBus` | Functional-interface registration with an ID. |
+| `<E> register(Subscriber<E> subscriber, String eventId, ThreadMode threadMode)` | `EventBus` | Functional-interface registration with an ID and mode. |
 | `unregister(Object subscriber)` | `EventBus` | Remove every handler for that subscriber instance. |
 | `post(Object event)` | `EventBus` | Deliver on the unqualified channel. |
 | `post(String eventId, Object event)` | `EventBus` | Deliver on the specified channel. |
@@ -467,8 +468,9 @@ All signatures below are public. Factories are static; the remaining methods ope
 | `subscribers(String eventId, Class<?> eventType)` | `List<Object>` | Matching subscriber instances on one channel. |
 | `allSubscribers()` | `List<Object>` | All registered instances. |
 | `countOfSubscribers()` | `int` | Count registered instances. |
-| `hasSubscribers(Class<?> eventType)` | `boolean` | Check type compatibility across all channels. |
+| `hasSubscribers(Class<?> eventType)` | `boolean` | Check type compatibility on the unqualified channel. |
 | `hasSubscribers(String eventId, Class<?> eventType)` | `boolean` | Check type compatibility on one channel. |
+| `hasAnySubscribers(Class<?> eventType)` | `boolean` | Check type compatibility across all channels. |
 | `<T> stickyEvents(Class<T> eventType)` | `List<T>` | Compatible retained events without an ID. |
 | `<T> stickyEvents(String eventId, Class<T> eventType)` | `List<T>` | Compatible retained events on one channel. |
 | `removeStickyEvent(Object event)` | `boolean` | Remove an unqualified retained object by identity. |
@@ -509,8 +511,9 @@ The supported delivery modes are `ThreadMode.DEFAULT` and `ThreadMode.THREAD_POO
 | Null executor passed to `create(identifier, executor)` | `IllegalArgumentException`. |
 | Null event type passed to a subscriber query, sticky query, or type-based sticky removal | `IllegalArgumentException`. |
 | No usable subscriber method, conflicting inherited settings or event types, or unsupported registration thread mode | `IllegalArgumentException`. |
-| Annotated static class method or public annotated instance method with invalid parameter count | `IllegalArgumentException` during registration. |
-| Lambda or other unannotated Object-typed `Subscriber` registered without a non-empty ID | `IllegalStateException`. |
+| Annotated static or non-public class method, or public annotated instance method with invalid parameter count | `IllegalArgumentException` during registration. |
+| Lambda or other unannotated Object-typed `Subscriber` registered without a non-empty ID | `IllegalArgumentException`. |
+| Handler depends on generic supertype metadata that cannot be loaded or unambiguously recovered | `TypeNotPresentException` during registration. |
 | Subscriber callback throws | Caught and logged; other matching handlers can still receive the event. |
 | Executor submission throws an exception such as `RejectedExecutionException` | Public posting and sticky replay log it and continue to other deliveries. |
 | Executor submission throws an `Error` | The error propagates; posting is not an all-throwable isolation boundary. |
@@ -533,7 +536,7 @@ Delivery failures are reported through the logging facade in abacus-common. `pos
 | Some rapid or repeated posts disappear | Check `intervalMillis`, `deduplicate`, and executor rejection or discard policy. |
 | Sticky replay returns several old values | Retention is by object identity; remove obsolete entries explicitly. |
 | Removing an equal sticky value returns false | Pass the original object instance and its currently retained ID. |
-| `hasSubscribers(eventType)` is true but posting finds no recipient | This overload ignores IDs. Check `hasSubscribers(eventId, eventType)` for the intended channel. |
+| `hasAnySubscribers(eventType)` is true but posting finds no recipient | `hasAnySubscribers` checks all channels. Check `hasSubscribers(eventType)` or `hasSubscribers(eventId, eventType)` for the intended channel. |
 | `NoClassDefFoundError` for abacus utility classes | Include abacus-common on the runtime classpath. |
 
 ## Building and testing

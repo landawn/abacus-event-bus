@@ -318,7 +318,7 @@ public class EventBusLookupCacheTest extends TestBase {
             bus.register(unnamed).unregister(named);
             bus.register(named, "named").unregister(unnamed);
         };
-        Runnable query = () -> assertTrue(bus.hasSubscribers(String.class), "A matching handler was registered throughout");
+        Runnable query = () -> assertTrue(bus.hasAnySubscribers(String.class), "A matching handler was registered throughout");
         runConcurrently(() -> runBatches(startBatch, handoff), () -> runBatches(startBatch, query));
     }
 
@@ -364,7 +364,8 @@ public class EventBusLookupCacheTest extends TestBase {
         assertFalse(bus.hasSubscribers("ORDERS", Number.class));
 
         bus.register(listener, "new");
-        assertTrue(bus.hasSubscribers(Integer.class));
+        assertTrue(bus.hasAnySubscribers(Integer.class));
+        assertFalse(bus.hasSubscribers(Integer.class));
         assertFalse(bus.hasSubscribers(null, Integer.class));
         assertFalse(bus.hasSubscribers("orders", Number.class));
         assertTrue(bus.hasSubscribers("new", Integer.class));
@@ -382,20 +383,22 @@ public class EventBusLookupCacheTest extends TestBase {
             public void on(Integer event) {
             }
         };
+        assertFalse(bus.hasAnySubscribers(Integer.class));
         assertFalse(bus.hasSubscribers(Integer.class));
 
         bus.register(numbers, "first");
-        assertTrue(bus.hasSubscribers(Integer.class));
-        assertFalse(bus.hasSubscribers(Number.class), "a handler for a subtype does not accept its supertype");
+        assertTrue(bus.hasAnySubscribers(Integer.class));
+        assertFalse(bus.hasSubscribers(Integer.class));
+        assertFalse(bus.hasAnySubscribers(Number.class), "a handler for a subtype does not accept its supertype");
 
-        // Re-registering under another ID replaces the registration. hasSubscribers ignores event IDs, so it stays
+        // Re-registering under another ID replaces the registration. hasAnySubscribers ignores event IDs, so it stays
         // true; the ID-aware query checks that the handler actually moved.
         bus.register(numbers, "second");
-        assertTrue(bus.hasSubscribers(Integer.class));
+        assertTrue(bus.hasAnySubscribers(Integer.class));
         assertTrue(bus.subscribers("first", Integer.class).isEmpty(), "the old event ID no longer has the handler");
         assertEquals(List.of(numbers), bus.subscribers("second", Integer.class));
         bus.unregister(numbers);
-        assertFalse(bus.hasSubscribers(Integer.class));
+        assertFalse(bus.hasAnySubscribers(Integer.class));
     }
 
     @Test

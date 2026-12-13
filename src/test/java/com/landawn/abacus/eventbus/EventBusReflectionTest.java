@@ -1,6 +1,7 @@
 package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -590,6 +591,484 @@ public class EventBusReflectionTest extends TestBase {
         assertTrue(bus.subscribers("base", Integer.class).isEmpty());
         bus.post("direct").post("base", 1).post("ping", 2).post(3);
         assertEquals(List.of("direct", "ping:2"), events);
+    }
+
+    @Test
+    void register_whenProxyOverridesGenericMethodArrayParameter_usesOnlySpecializedHandler() {
+        List<Object> events = new ArrayList<>();
+        Object proxy = recordingProxy(events, ConcreteArrayInterface.class);
+        EventBus bus = EventBus.create().register(proxy);
+
+        assertTrue(bus.subscribers("base", String[].class).isEmpty());
+        String[] payload = { "ok" };
+        bus.post("base", payload).post("child", payload);
+        assertEquals(List.of((Object) payload), events);
+    }
+
+    interface GenericArrayInterface<A> {
+        @Subscribe(eventId = "base")
+        <B extends A> void on(B[] event);
+    }
+
+    interface ConcreteArrayInterface extends GenericArrayInterface<String> {
+        @Override
+        @Subscribe(eventId = "child")
+        void on(String[] event);
+    }
+
+    @Test
+    void register_whenProxyOrLambdaHasAlphaEquivalentGenericOverrides_deliversOnce() {
+        List<Object> proxyEvents = new ArrayList<>();
+        Object proxy = recordingProxy(proxyEvents, LeftAlphaList.class, RightAlphaList.class);
+        EventBus.create().register(proxy).post("same", List.of("v"));
+        assertEquals(List.of(List.of("v")), proxyEvents);
+
+        List<Object> fBoundedEvents = new ArrayList<>();
+        Object fProxy = recordingProxy(fBoundedEvents, LeftFBounded.class, RightFBounded.class);
+        EventBus.create().register(fProxy).post("fbound", List.of("a"));
+        assertEquals(List.of(List.of("a")), fBoundedEvents);
+    }
+
+    interface RootAlphaList {
+        @Subscribe(eventId = "same")
+        <T> void on(List<T> event);
+    }
+
+    interface LeftAlphaList extends RootAlphaList {
+        @Override
+        <U> void on(List<U> event);
+    }
+
+    interface RightAlphaList extends RootAlphaList {
+        @Override
+        <V> void on(List<V> event);
+    }
+
+    interface RootFBounded {
+        @Subscribe(eventId = "fbound")
+        <T extends Comparable<T>> void on(List<T> event);
+    }
+
+    interface LeftFBounded extends RootFBounded {
+        @Override
+        <U extends Comparable<U>> void on(List<U> event);
+    }
+
+    interface RightFBounded extends RootFBounded {
+        @Override
+        <V extends Comparable<V>> void on(List<V> event);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxyHasIndirectRawSuperinterfaceBeforeSpecialized_preservesSpecializationInEitherOrder(boolean rawFirst) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = rawFirst ? recordingProxy(events, IndirectRawSubscriber.class, StringSubscriber.class)
+                : recordingProxy(events, StringSubscriber.class, IndirectRawSubscriber.class);
+
+        EventBus bus = EventBus.create().register(proxy);
+        bus.post(42).post("hello");
+        assertEquals(List.of("hello"), events);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxyHasMultiHopRawSuperinterfaceBeforeSpecialized_preservesSpecializationInEitherOrder(boolean rawFirst) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = rawFirst ? recordingProxy(events, MultiHopRawSub.class, MultiHopStringSub.class)
+                : recordingProxy(events, MultiHopStringSub.class, MultiHopRawSub.class);
+
+        EventBus.create().register(proxy).post(42).post("hello");
+        assertEquals(List.of("hello"), events);
+    }
+
+    interface TypedSubscriberMid<T> extends Subscriber<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface MultiHopRawSub extends TypedSubscriberMid {
+    }
+
+    interface MultiHopStringSub extends TypedSubscriberMid<String> {
+    }
+
+    interface PlainRunnableSub extends Subscriber<Runnable> {
+    }
+
+    interface IntersectionRunnableSub<T extends Runnable & CharSequence> extends Subscriber<T> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxyCombinesDifferentIntersectionBoundsOnSameInterface_rejectsInEitherOrder(boolean plainFirst) {
+        Object proxy = plainFirst ? recordingProxy(new ArrayList<>(), PlainRunnableSub.class, IntersectionRunnableSub.class)
+                : recordingProxy(new ArrayList<>(), IntersectionRunnableSub.class, PlainRunnableSub.class);
+
+        assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface IndirectRawSubscriber extends Subscriber {
+    }
+
+    interface IntegerSubscriber extends Subscriber<Integer> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxyCombinesConflictingParameterizationsOfSameInterface_rejectsInEitherOrder(boolean stringFirst) {
+        Object proxy = stringFirst ? recordingProxy(new ArrayList<>(), StringSubscriber.class, IntegerSubscriber.class)
+                : recordingProxy(new ArrayList<>(), IntegerSubscriber.class, StringSubscriber.class);
+
+        assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
+    }
+
+    interface IntGenericListener<T> {
+        @Subscribe(eventId = "ints")
+        void on(T event);
+    }
+
+    interface IntSpecializedListener extends IntGenericListener<Integer> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxySubscriberCollidesWithIncompatibleAnnotatedInterface_rejectsInEitherOrder(boolean subscriberFirst) {
+        Object proxy = subscriberFirst ? recordingProxy(new ArrayList<>(), StringSubscriber.class, IntSpecializedListener.class)
+                : recordingProxy(new ArrayList<>(), IntSpecializedListener.class, StringSubscriber.class);
+
+        assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
+    }
+
+    public interface UnrelatedGeneric<X> {
+    }
+
+    public static class ListenerWithMissingSuperInterfaceTypeArg implements UnrelatedGeneric<OptionalElement> {
+        public String received;
+
+        @Subscribe
+        public void on(String event) {
+            received = event;
+        }
+    }
+
+    @Test
+    void register_whenUnrelatedSuperinterfaceReferencesMissingClass_registersCleanly() throws Exception {
+        ClassLoader loader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                ListenerWithMissingSuperInterfaceTypeArg.class);
+        Class<?> type = loader.loadClass(ListenerWithMissingSuperInterfaceTypeArg.class.getName());
+        Object listener = type.getConstructor().newInstance();
+        assertThrows(TypeNotPresentException.class, type::getGenericInterfaces);
+
+        EventBus.create().register(listener).post("delivered");
+        assertEquals("delivered", type.getField("received").get(listener));
+    }
+
+    public static class TypedSubscriberWithMissingSibling implements Subscriber<String>, UnrelatedGeneric<OptionalElement> {
+        public final List<String> received = new ArrayList<>();
+
+        @Override
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    public interface ProxySubscriberWithMissingSibling extends Subscriber<String>, UnrelatedGeneric<OptionalElement> {
+    }
+
+    public interface ProxyMidSubscriberWithMissingSibling extends MidSubscriber<String>, UnrelatedGeneric<OptionalElement> {
+    }
+
+    public interface PublicCharSeqBoundedSubscriberMid<T extends CharSequence> extends Subscriber<T> {
+    }
+
+    public interface PublicStringSubscriber extends Subscriber<String> {
+    }
+
+    public interface PublicMidCharSeqBounded<T extends CharSequence> extends MidSubscriber<T> {
+    }
+
+    public interface PublicMidStringSubscriber extends MidSubscriber<String> {
+    }
+
+    public interface MissingMarkerInterface extends UnrelatedGeneric<OptionalElement> {
+    }
+
+    @Test
+    void register_whenSubscriberSharesClassWithMissingGenericInterface_preservesTypeOrFailsFast() throws Exception {
+        ClassLoader concreteLoader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                TypedSubscriberWithMissingSibling.class);
+        Class<?> concreteType = concreteLoader.loadClass(TypedSubscriberWithMissingSibling.class.getName());
+        Object concrete = concreteType.getConstructor().newInstance();
+        assertThrows(TypeNotPresentException.class, concreteType::getGenericInterfaces);
+
+        EventBus bus = EventBus.create().register(concrete);
+        bus.post(42).post("hello");
+        assertEquals(List.of("hello"), concreteType.getField("received").get(concrete));
+
+        // When no concrete bridge target exists to recover E, fail fast instead of widening to Object.
+        ClassLoader proxyLoader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                ProxySubscriberWithMissingSibling.class);
+        Class<?> proxyIface = proxyLoader.loadClass(ProxySubscriberWithMissingSibling.class.getName());
+        Object proxy = Proxy.newProxyInstance(proxyLoader, new Class<?>[] { proxyIface }, (p, m, a) -> null);
+        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy, "id"));
+    }
+
+    @Test
+    void register_whenProxyCombinesDegradedAndRawOrConcreteSubscribers_failsFastInEveryOrder() throws Exception {
+        ClassLoader loader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                MidSubscriber.class, ProxySubscriberWithMissingSibling.class, ProxyMidSubscriberWithMissingSibling.class,
+                PublicCharSeqBoundedSubscriberMid.class, PublicStringSubscriber.class, PublicMidCharSeqBounded.class, PublicMidStringSubscriber.class,
+                MissingMarkerInterface.class);
+        Class<?> degradedDirect = loader.loadClass(ProxySubscriberWithMissingSibling.class.getName());
+        Class<?> degradedMid = loader.loadClass(ProxyMidSubscriberWithMissingSibling.class.getName());
+        Class<?> rawCharSeq = loader.loadClass(PublicCharSeqBoundedSubscriberMid.class.getName());
+        Class<?> concreteString = loader.loadClass(PublicStringSubscriber.class.getName());
+        Class<?> rawMidCharSeq = loader.loadClass(PublicMidCharSeqBounded.class.getName());
+        Class<?> concreteMidString = loader.loadClass(PublicMidStringSubscriber.class.getName());
+        Class<?> unrelatedMissing = loader.loadClass(MissingMarkerInterface.class.getName());
+
+        // [Degraded, Raw] must fail fast in both orders rather than delivering StringBuilder via raw CharSequence.
+        for (Class<?>[] pair : new Class<?>[][] { { degradedDirect, rawCharSeq }, { rawCharSeq, degradedDirect } }) {
+            Object proxy = Proxy.newProxyInstance(loader, pair, (p, m, a) -> null);
+            assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy));
+            assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy, "id"));
+        }
+
+        // [Degraded, Raw, Concrete] must behave identically across all 6 permutations (direct and intermediate).
+        for (Class<?>[] perm : permutations(degradedDirect, rawCharSeq, concreteString)) {
+            Object proxy = Proxy.newProxyInstance(loader, perm, (p, m, a) -> null);
+            assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy));
+        }
+        for (Class<?>[] perm : permutations(degradedMid, rawCharSeq, concreteString)) {
+            Object proxy = Proxy.newProxyInstance(loader, perm, (p, m, a) -> null);
+            assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy));
+        }
+        for (Class<?>[] perm : permutations(degradedMid, rawMidCharSeq, concreteMidString)) {
+            Object proxy = Proxy.newProxyInstance(loader, perm, (p, m, a) -> null);
+            assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy));
+        }
+
+        // An unrelated degraded marker interface must NOT affect a healthy Subscriber<String> in either order.
+        for (Class<?>[] pair : new Class<?>[][] { { concreteString, unrelatedMissing }, { unrelatedMissing, concreteString } }) {
+            List<Object> events = new ArrayList<>();
+            Object proxy = Proxy.newProxyInstance(loader, pair, (p, m, a) -> {
+                if (m.getDeclaringClass() == Object.class) {
+                    return m.invoke(this, a);
+                }
+                events.add(a[0]);
+                return null;
+            });
+            EventBus.create().register(proxy).post(42).post("ok");
+            assertEquals(List.of("ok"), events);
+        }
+    }
+
+    public interface MidSubscriber<T> extends Subscriber<T> {
+    }
+
+    public static class MultiHopSubscriberWithMissingSibling implements MidSubscriber<String>, UnrelatedGeneric<OptionalElement> {
+        public final List<String> received = new ArrayList<>();
+
+        @Override
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    public interface DefaultGenericHandler<T> {
+        @Subscribe
+        default void on(T event) {
+            received().add(event);
+        }
+
+        List<Object> received();
+    }
+
+    public static class InheritedDefaultWithMissingSibling implements DefaultGenericHandler<String>, UnrelatedGeneric<OptionalElement> {
+        public final List<Object> received = new ArrayList<>();
+
+        @Override
+        public List<Object> received() {
+            return received;
+        }
+    }
+
+    public interface ConcreteDefaultStringSub extends DefaultGenericHandler<String> {
+    }
+
+    public static class NonGenericDefaultSubWithMissingSibling implements ConcreteDefaultStringSub, UnrelatedGeneric<OptionalElement> {
+        public final List<Object> received = new ArrayList<>();
+
+        @Override
+        public List<Object> received() {
+            return received;
+        }
+    }
+
+    @Test
+    void register_whenMultiHopSubscriberOrInheritedDefaultSharesMissingSibling_preservesTypeOrFailsFast() throws Exception {
+        ClassLoader multiHopLoader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                MidSubscriber.class, MultiHopSubscriberWithMissingSibling.class);
+        Class<?> multiHopType = multiHopLoader.loadClass(MultiHopSubscriberWithMissingSibling.class.getName());
+        Object multiHop = multiHopType.getConstructor().newInstance();
+        assertThrows(TypeNotPresentException.class, multiHopType::getGenericInterfaces);
+
+        EventBus.create().register(multiHop).post(42).post("hello");
+        assertEquals(List.of("hello"), multiHopType.getField("received").get(multiHop));
+
+        ClassLoader defaultLoader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                DefaultGenericHandler.class, InheritedDefaultWithMissingSibling.class);
+        Class<?> defaultType = defaultLoader.loadClass(InheritedDefaultWithMissingSibling.class.getName());
+        Object inheritedDefault = defaultType.getConstructor().newInstance();
+        assertThrows(TypeNotPresentException.class, defaultType::getGenericInterfaces);
+        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(inheritedDefault));
+        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(inheritedDefault, "id"));
+
+        ClassLoader concreteSubLoader = EventBusClassLoaderTest.fixtureLoader(OptionalElement.class, EventBusReflectionTest.class, UnrelatedGeneric.class,
+                DefaultGenericHandler.class, ConcreteDefaultStringSub.class, NonGenericDefaultSubWithMissingSibling.class);
+        Class<?> concreteSubType = concreteSubLoader.loadClass(NonGenericDefaultSubWithMissingSibling.class.getName());
+        Object concreteSub = concreteSubType.getConstructor().newInstance();
+        assertThrows(TypeNotPresentException.class, concreteSubType::getGenericInterfaces);
+
+        EventBus.create().register(concreteSub).post(42).post("hello");
+        assertEquals(List.of("hello"), concreteSubType.getField("received").get(concreteSub));
+    }
+
+    interface NumberBoundedSubscriberMid<T extends Number> extends Subscriber<T> {
+    }
+
+    interface CharSeqBoundedSubscriberMid<T extends CharSequence> extends Subscriber<T> {
+    }
+
+    interface SerializableBoundedSubscriberMid<T extends java.io.Serializable> extends Subscriber<T> {
+    }
+
+    interface MultiHopBoundedMid<T> extends Subscriber<T> {
+    }
+
+    interface MultiHopCharSeqMid<T extends CharSequence> extends MultiHopBoundedMid<T> {
+    }
+
+    interface MultiHopSerializableMid<T extends java.io.Serializable> extends MultiHopBoundedMid<T> {
+    }
+
+    interface MultiHopStringMid extends MultiHopBoundedMid<String> {
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxyCombinesTwoRawSubscriberPaths_mergesOrderIndependently(boolean unboundedFirst) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = unboundedFirst ? recordingProxy(events, MultiHopRawSub.class, NumberBoundedSubscriberMid.class)
+                : recordingProxy(events, NumberBoundedSubscriberMid.class, MultiHopRawSub.class);
+
+        EventBus.create().register(proxy).post("ignored").post(7);
+        assertEquals(List.of(7), events);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void register_whenProxyCombinesIncomparableRawSubscriberPaths_rejectsInEitherOrder(boolean numberFirst) {
+        Object proxy = numberFirst ? recordingProxy(new ArrayList<>(), NumberBoundedSubscriberMid.class, CharSeqBoundedSubscriberMid.class)
+                : recordingProxy(new ArrayList<>(), CharSeqBoundedSubscriberMid.class, NumberBoundedSubscriberMid.class);
+
+        assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
+    }
+
+    @Test
+    void register_whenProxyCombinesThreeCompatibleSubscriberInterfaces_succeedsInAllSixPermutations() {
+        Class<?>[][] directPerms = permutations(CharSeqBoundedSubscriberMid.class, SerializableBoundedSubscriberMid.class, StringSubscriber.class);
+        for (Class<?>[] contracts : directPerms) {
+            List<Object> events = new ArrayList<>();
+            Object proxy = recordingProxy(events, contracts);
+            EventBus bus = EventBus.create().register(proxy);
+            assertTrue(bus.hasSubscribers(String.class));
+            assertFalse(bus.hasSubscribers(StringBuilder.class));
+            assertFalse(bus.hasSubscribers(Integer.class));
+            bus.post(42).post(new StringBuilder("sb")).post("ok");
+            assertEquals(List.of("ok"), events);
+        }
+
+        Class<?>[][] multiHopPerms = permutations(MultiHopCharSeqMid.class, MultiHopSerializableMid.class, MultiHopStringMid.class);
+        for (Class<?>[] contracts : multiHopPerms) {
+            List<Object> events = new ArrayList<>();
+            Object proxy = recordingProxy(events, contracts);
+            EventBus bus = EventBus.create().register(proxy);
+            bus.post(42).post(new StringBuilder("sb")).post("hop");
+            assertEquals(List.of("hop"), events);
+        }
+    }
+
+    @Test
+    void register_whenProxyCombinesThreeIncompatibleSubscriberInterfaces_rejectsInAllSixPermutations() {
+        Class<?>[][] perms = permutations(NumberBoundedSubscriberMid.class, CharSeqBoundedSubscriberMid.class, IntegerSubscriber.class);
+        for (Class<?>[] contracts : perms) {
+            Object proxy = recordingProxy(new ArrayList<>(), contracts);
+            assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
+        }
+    }
+
+    private static Class<?>[][] permutations(Class<?> a, Class<?> b, Class<?> c) {
+        return new Class<?>[][] { { a, b, c }, { a, c, b }, { b, a, c }, { b, c, a }, { c, a, b }, { c, b, a } };
+    }
+
+    interface TwoParamHandler<E, M> {
+        @Subscribe(eventId = "shared")
+        void on(E event);
+    }
+
+    interface TwoParamInt extends TwoParamHandler<String, Integer> {
+    }
+
+    interface TwoParamLong extends TwoParamHandler<String, Long> {
+    }
+
+    interface MarkerInterface<X> {
+    }
+
+    interface StringSubWithIntMarker extends Subscriber<String>, MarkerInterface<Integer> {
+    }
+
+    interface LongMarker extends MarkerInterface<Long> {
+    }
+
+    @Test
+    void register_whenProxyConflictsOnlyOnUnusedTypeParameters_registersCompatibleHandler() {
+        List<Object> sharedEvents = new ArrayList<>();
+        Object sharedProxy = recordingProxy(sharedEvents, TwoParamInt.class, TwoParamLong.class);
+        EventBus.create().register(sharedProxy).post("shared", 42).post("shared", "ok");
+        assertEquals(List.of("ok"), sharedEvents);
+
+        List<Object> markerEvents = new ArrayList<>();
+        Object markerProxy = recordingProxy(markerEvents, StringSubWithIntMarker.class, LongMarker.class);
+        EventBus.create().register(markerProxy).post(42).post("marked");
+        assertEquals(List.of("marked"), markerEvents);
+    }
+
+    @Test
+    void register_whenNonProxyAnnotatedSubscriberRegisters_usesDirectSubscriberDispatch() throws Exception {
+        class AnnotatedInternalSubscriber implements Subscriber<String> {
+            final List<String> events = new ArrayList<>();
+
+            @Override
+            @Subscribe(sticky = true)
+            public void on(String event) {
+                events.add(event);
+            }
+        }
+
+        EventBus bus = EventBus.create();
+        bus.postSticky("replayed");
+        AnnotatedInternalSubscriber subscriber = new AnnotatedInternalSubscriber();
+        bus.register(subscriber).post("live");
+
+        assertEquals(List.of("replayed", "live"), subscriber.events);
+        var field = EventBus.class.getDeclaredField("classMetaSubMap");
+        field.setAccessible(true);
+        List<?> handlers = (List<?>) ((ClassValue<?>) field.get(null)).get(AnnotatedInternalSubscriber.class);
+        EventBus.SubIdentifier prototype = (EventBus.SubIdentifier) handlers.getFirst();
+        assertTrue(prototype.directSubscriber, "Non-proxy annotated Subscriber must dispatch directly without reflection");
     }
 
     private static Object altMetafactoryLambda(Class<?> contract, MethodType samMethodType, MethodType bridgeMethodType, List<Object> events) throws Throwable {

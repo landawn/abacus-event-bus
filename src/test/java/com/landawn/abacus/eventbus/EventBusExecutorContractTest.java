@@ -191,6 +191,7 @@ public class EventBusExecutorContractTest extends TestBase {
     void create_whenJvmIsAlreadyShuttingDown_keepsDefaultAndCustomExecutorsUsable(@TempDir Path directory) throws Exception {
         List<String> command = new ArrayList<>();
         command.add(Path.of(System.getProperty("java.home"), "bin", "java").toString());
+        command.add("-Xmx128m");
         // The child must dump coverage after the work inside its shutdown hook, not at hook entry.
         ManagementFactory.getRuntimeMXBean()
                 .getInputArguments()
@@ -265,7 +266,8 @@ public class EventBusExecutorContractTest extends TestBase {
 
         bus.post("payload");
 
-        assertTrue(bus.isSupportedThreadMode(override));
+        assertTrue(override == null || EventBus.isSupportedThreadMode(override));
+        assertFalse(EventBus.isSupportedThreadMode(null));
         if (override == ThreadMode.DEFAULT) {
             assertTrue(queued.isEmpty());
             assertEquals("payload", listener.value);
@@ -582,9 +584,14 @@ public class EventBusExecutorContractTest extends TestBase {
 
     @Test
     void shutdownProbe_whenRun_leavesProbeUnstarted() throws Exception {
-        Field probeField = EventBus.class.getDeclaredField("SHUTDOWN_PROBE");
-        probeField.setAccessible(true);
-        Thread probe = (Thread) probeField.get(null);
+        Method probeMethod = EventBus.class.getDeclaredMethod("shutdownProbe");
+        probeMethod.setAccessible(true);
+        Field registryField = EventBus.class.getDeclaredField("HOOKED_EXECUTORS");
+        registryField.setAccessible(true);
+        Thread probe;
+        synchronized (registryField.get(null)) {
+            probe = (Thread) probeMethod.invoke(null);
+        }
         assertEquals(Thread.State.NEW, probe.getState());
         Field holderField = Thread.class.getDeclaredField("holder");
         holderField.setAccessible(true);
@@ -616,7 +623,7 @@ public class EventBusExecutorContractTest extends TestBase {
         inSystem.start();
         inSystem.join(5000);
         assertNull(failure.get());
-        assertSame(system, fromSystem.get(), "A caller already in the system group is the top of the walk");
+        assertSame(fromTestThread, fromSystem.get(), "A caller in the system group must resolve to a regular child group below system");
 
         ThreadGroup nested = new ThreadGroup(fromTestThread, "eventbus-nested");
         ThreadGroup deeper = new ThreadGroup(nested, "eventbus-deeper");
@@ -1000,6 +1007,9 @@ public class EventBusExecutorContractTest extends TestBase {
                 }
             });
             try {
+                // Public exported handlers work without suppressAccessChecks.
+                bus.register(new PublicAccessibleSubscriber());
+                bus.post("ok");
                 bus.register(new AccessDeniedSubscriber());
                 System.out.println("Registration succeeded although the handler could not be made accessible");
             } catch (SecurityException e) {
@@ -1014,7 +1024,13 @@ public class EventBusExecutorContractTest extends TestBase {
         }
     }
 
-    public static final class AccessDeniedSubscriber {
+    public static final class PublicAccessibleSubscriber {
+        @Subscribe
+        public void onEvent(String event) {
+        }
+    }
+
+    static final class AccessDeniedSubscriber {
         @Subscribe
         public void onEvent(String event) {
         }
@@ -1095,9 +1111,15 @@ public class EventBusExecutorContractTest extends TestBase {
                 System.out.println("Caller in the main group resolved a different group");
                 return;
             }
-            java.lang.reflect.Field probe = EventBus.class.getDeclaredField("SHUTDOWN_PROBE");
-            probe.setAccessible(true);
-            ThreadGroup hookGroup = ((Thread) probe.get(null)).getThreadGroup();
+            java.lang.reflect.Method probeMethod = EventBus.class.getDeclaredMethod("shutdownProbe");
+            probeMethod.setAccessible(true);
+            java.lang.reflect.Field registryField = EventBus.class.getDeclaredField("HOOKED_EXECUTORS");
+            registryField.setAccessible(true);
+            Thread probeThread;
+            synchronized (registryField.get(null)) {
+                probeThread = (Thread) probeMethod.invoke(null);
+            }
+            ThreadGroup hookGroup = probeThread.getThreadGroup();
             if (hookGroup != main) {
                 System.out.println("Hook thread joined group " + hookGroup.getName());
             } else if (!"EVENTBUS_WORKER_GROUP_OK".equals(workerResult.get())) {
@@ -1109,7 +1131,7 @@ public class EventBusExecutorContractTest extends TestBase {
         }
     }
 
-    /** Create the first worker under a restricted context so the test cannot observe an already pooled thread. */
+    /** Verifies per-task ACC isolation on shared default workers: guaranteed reuse with no escalation or contamination. */
     @SuppressWarnings("removal")
     public static final class WorkerPermissionsProbe {
         private static final Permission READ_VERSION = new PropertyPermission("java.version", "read");
@@ -1117,15 +1139,75 @@ public class EventBusExecutorContractTest extends TestBase {
         public static void main(String[] args) throws Exception {
             EventBus bus = EventBus.create();
             InheritableThreadLocal<String> request = new InheritableThreadLocal<>();
-            CountDownLatch delivered = new CountDownLatch(1);
+            int poolSize = Math.max(8, Runtime.getRuntime().availableProcessors());
+            CountDownLatch allUnrestrictedStarted = new CountDownLatch(poolSize);
+            CountDownLatch releaseUnrestricted = new CountDownLatch(1);
+            CountDownLatch unrestrictedDone = new CountDownLatch(poolSize);
+            CountDownLatch allRestrictedStarted = new CountDownLatch(poolSize);
+            CountDownLatch releaseRestricted = new CountDownLatch(1);
+            CountDownLatch restrictedDone = new CountDownLatch(poolSize);
+            CountDownLatch allFollowUpStarted = new CountDownLatch(poolSize);
+            CountDownLatch releaseFollowUp = new CountDownLatch(1);
+            CountDownLatch followUpDone = new CountDownLatch(poolSize);
+            java.util.Set<Thread> unrestrictedWorkers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            java.util.Set<Thread> restrictedWorkers = java.util.concurrent.ConcurrentHashMap.newKeySet();
+            java.util.Set<Thread> followUpWorkers = java.util.concurrent.ConcurrentHashMap.newKeySet();
             AtomicReference<String> failure = new AtomicReference<>();
+
             Subscriber<String> listener = event -> {
-                if (canReadVersion()) {
-                    failure.set("The worker lost its creator's permission restriction");
-                } else if (request.get() != null || Thread.currentThread().getContextClassLoader() != ClassLoader.getSystemClassLoader()) {
-                    failure.set("The worker inherited the application context");
+                Thread worker = Thread.currentThread();
+                if (request.get() != null || worker.getContextClassLoader() != ClassLoader.getSystemClassLoader()) {
+                    failure.compareAndSet(null, "The worker inherited the application context");
                 }
-                delivered.countDown();
+                if ("unrestricted-warmup".equals(event)) {
+                    if (!canReadVersion()) {
+                        failure.compareAndSet(null, "Unrestricted warmup task lost permission");
+                    }
+                    unrestrictedWorkers.add(worker);
+                    allUnrestrictedStarted.countDown();
+                    try {
+                        if (!releaseUnrestricted.await(5, TimeUnit.SECONDS)) {
+                            failure.compareAndSet(null, "Timed out waiting to release warmup workers");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        failure.compareAndSet(null, "Warmup worker interrupted");
+                    } finally {
+                        unrestrictedDone.countDown();
+                    }
+                } else if ("restricted".equals(event)) {
+                    if (canReadVersion()) {
+                        failure.compareAndSet(null, "Restricted post escalated to a privileged worker's permissions");
+                    }
+                    restrictedWorkers.add(worker);
+                    allRestrictedStarted.countDown();
+                    try {
+                        if (!releaseRestricted.await(5, TimeUnit.SECONDS)) {
+                            failure.compareAndSet(null, "Timed out waiting to release restricted workers");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        failure.compareAndSet(null, "Restricted worker interrupted");
+                    } finally {
+                        restrictedDone.countDown();
+                    }
+                } else if ("unrestricted-after".equals(event)) {
+                    if (!canReadVersion()) {
+                        failure.compareAndSet(null, "Unrestricted post lost permission on a reused worker");
+                    }
+                    followUpWorkers.add(worker);
+                    allFollowUpStarted.countDown();
+                    try {
+                        if (!releaseFollowUp.await(5, TimeUnit.SECONDS)) {
+                            failure.compareAndSet(null, "Timed out waiting to release follow-up workers");
+                        }
+                    } catch (InterruptedException e) {
+                        Thread.currentThread().interrupt();
+                        failure.compareAndSet(null, "Follow-up worker interrupted");
+                    } finally {
+                        followUpDone.countDown();
+                    }
+                }
             };
             bus.register(listener, "probe", ThreadMode.THREAD_POOL_EXECUTOR);
             System.setSecurityManager(new SecurityManager() {
@@ -1142,16 +1224,54 @@ public class EventBusExecutorContractTest extends TestBase {
             Thread.currentThread().setContextClassLoader(new ClassLoader() {
             });
             request.set("request");
+
+            // 1. Spawn all core workers simultaneously under the unrestricted context so subsequent posts must reuse them.
+            for (int i = 0; i < poolSize; i++) {
+                bus.post("probe", "unrestricted-warmup");
+            }
+            if (!allUnrestrictedStarted.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Core workers did not all start during unrestricted warmup");
+            }
+            releaseUnrestricted.countDown();
+            if (!unrestrictedDone.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Warmup tasks did not complete");
+            }
+
+            // 2. Hold all poolSize restricted tasks concurrently so every warmup worker must run a restricted task.
             AccessControlContext restricted = new AccessControlContext(new ProtectionDomain[] { new ProtectionDomain(null, new Permissions()) });
             AccessController.doPrivileged((PrivilegedAction<Void>) () -> {
                 if (canReadVersion()) {
                     throw new AssertionError("The posting context must lack the test permission");
                 }
-                bus.post("probe", "first");
+                for (int i = 0; i < poolSize; i++) {
+                    bus.post("probe", "restricted");
+                }
                 return null;
             }, restricted);
-            if (!delivered.await(5, TimeUnit.SECONDS)) {
-                throw new AssertionError("The worker did not deliver the event");
+            if (!allRestrictedStarted.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Core workers did not all run restricted tasks");
+            }
+            releaseRestricted.countDown();
+            if (!restrictedDone.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("The worker did not deliver restricted events");
+            }
+            if (!restrictedWorkers.equals(unrestrictedWorkers)) {
+                throw new AssertionError("Restricted tasks did not reuse the exact pool created by the unrestricted context");
+            }
+
+            // 3. Hold all poolSize follow-up unrestricted tasks concurrently so every restricted worker is reused and verified.
+            for (int i = 0; i < poolSize; i++) {
+                bus.post("probe", "unrestricted-after");
+            }
+            if (!allFollowUpStarted.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Core workers did not all run follow-up unrestricted tasks");
+            }
+            releaseFollowUp.countDown();
+            if (!followUpDone.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("Unrestricted workers did not deliver follow-up events");
+            }
+            if (!followUpWorkers.equals(restrictedWorkers)) {
+                throw new AssertionError("Follow-up unrestricted tasks did not reuse the exact workers that ran restricted tasks");
             }
             if (failure.get() != null) {
                 throw new AssertionError(failure.get());
@@ -1435,6 +1555,7 @@ public class EventBusExecutorContractTest extends TestBase {
         String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
         List<String> command = new ArrayList<>();
         command.add(javaHome.resolve("bin").resolve(executable).toString());
+        command.add("-Xmx128m");
         if (recordCoverage) {
             command.addAll(jacocoAgentArguments());
         }

@@ -44,11 +44,12 @@ package com.landawn.abacus.eventbus;
  *
  * <p>A lambda or method reference targeting {@code Subscriber<String>} directly loses the type
  * argument at runtime. The bus treats it as an unannotated {@code Subscriber<Object>}. All such
- * subscribers require a non-empty event ID or registration throws {@link IllegalStateException}.
+ * subscribers require a non-empty event ID or registration throws {@link IllegalArgumentException}.
  * The bus attempts delivery of every event with that ID, so use one payload type per ID to avoid
- * cast failures inside the callback. The same ID requirement applies to named implementations
- * whose unannotated callback resolves to {@code Object}. Annotate that callback with
- * {@link Subscribe} to receive all event types without an ID.</p>
+ * cast failures inside the callback. The same ID requirement applies to any implementation
+ * whose unannotated callback resolves to {@code Object} (including named, anonymous, raw or
+ * unbounded generic implementations). Annotate that callback with {@link Subscribe} to receive
+ * all event types without an ID.</p>
  *
  * <pre>{@code
  * EventBus bus = EventBus.create();
@@ -72,10 +73,10 @@ public interface Subscriber<E> {
      * precedence over the annotated {@link Subscribe#threadMode() thread mode}. The same callback
      * can run concurrently on multiple threads.
      *
-     * <p>The bus catches and logs callback failures. Calling this method directly bypasses the bus's
-     * routing, filtering, thread selection and exception handling.</p>
+     * <p>The bus catches and logs callback failures (including {@link Error}). Calling this method
+     * directly bypasses the bus's routing, filtering, thread selection and exception handling.</p>
      *
-     * @param event the event, always non-null when delivered by the bus
+     * @param event the event, always non-{@code null} when delivered by the bus
      */
     void on(E event);
 }
