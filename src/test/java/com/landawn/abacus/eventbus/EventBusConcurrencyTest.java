@@ -33,81 +33,62 @@ import com.landawn.abacus.TestBase;
 public class EventBusConcurrencyTest extends TestBase {
 
     @Test
-    void unregister_whenRegistrationIsUpdatingIndexes_waitsForAtomicRemoval() throws Exception {
-        final EventBus eventBus = EventBus.create();
-        final RegistrationSubscriber subscriber = new RegistrationSubscriber();
-        final java.lang.reflect.Field indexField = EventBus.class.getDeclaredField("registeredEventIdSubMap");
-        indexField.setAccessible(true);
-        final Object eventIdIndex = indexField.get(eventBus);
-        final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final Thread registering = new Thread(() -> {
+    void unregister_whenRegistrationHoldsRegistryLock_removesAllHandlersAfterRegistration() throws Exception {
+        EventBus bus = EventBus.create();
+        RegistrationSubscriber subscriber = new RegistrationSubscriber();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread unregistering = Thread.ofPlatform().daemon().unstarted(() -> {
             try {
-                eventBus.register(subscriber, "concurrent");
+                bus.unregister(subscriber);
             } catch (Throwable e) {
-                failure.compareAndSet(null, e);
-            }
-        });
-        final Thread unregistering = new Thread(() -> {
-            try {
-                eventBus.unregister(subscriber);
-            } catch (Throwable e) {
-                failure.compareAndSet(null, e);
+                failure.set(e);
             }
         });
 
-        registering.setDaemon(true);
-        unregistering.setDaemon(true);
         try {
-            synchronized (eventIdIndex) {
-                // Pause registration after its main-registry update, before its event-ID update.
-                registering.start();
-                awaitBlocked(registering);
-                assertEquals(List.of(subscriber), eventBus.allSubscribers());
-
+            synchronized (registryLock(bus)) {
                 unregistering.start();
                 awaitBlocked(unregistering);
-                // Removal must wait for the pending registration transaction, otherwise its
-                // later event-ID insertion can leave an unlisted subscriber receiving events.
-                assertEquals(List.of(subscriber), eventBus.allSubscribers());
+                bus.register(subscriber, "concurrent");
+                assertEquals(List.of(subscriber), bus.allSubscribers());
+                assertEquals(List.of(subscriber), bus.subscribers("concurrent", String.class));
             }
         } finally {
-            registering.join(5000);
             unregistering.join(5000);
         }
 
-        assertFalse(registering.isAlive());
         assertFalse(unregistering.isAlive());
         assertNull(failure.get());
-        assertTrue(eventBus.allSubscribers().isEmpty());
-        eventBus.post("concurrent", "after removal");
+        assertTrue(bus.allSubscribers().isEmpty());
+        assertTrue(bus.subscribers("concurrent", String.class).isEmpty());
+        bus.post("concurrent", "after removal");
         assertNull(subscriber.lastEvent);
     }
 
     @Test
-    void subscribers_whenRegistrationIsBetweenIndexUpdates_agreesWithPost() throws Exception {
-        final EventBus eventBus = EventBus.create();
-        final RegistrationSubscriber subscriber = new RegistrationSubscriber();
-        final java.lang.reflect.Field indexField = EventBus.class.getDeclaredField("registeredEventIdSubMap");
-        indexField.setAccessible(true);
-        final Object eventIdIndex = indexField.get(eventBus);
-        final AtomicReference<Throwable> failure = new AtomicReference<>();
-        final Thread registering = new Thread(() -> {
+    void register_whenWaitingToUpdateRoutes_keepsQueriesAndPostsConsistent() throws Exception {
+        EventBus bus = EventBus.create();
+        RegistrationSubscriber subscriber = new RegistrationSubscriber();
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread registering = Thread.ofPlatform().daemon().unstarted(() -> {
             try {
-                eventBus.register(subscriber, "concurrent");
+                bus.register(subscriber, "concurrent");
             } catch (Throwable e) {
-                failure.compareAndSet(null, e);
+                failure.set(e);
             }
         });
-        final List<Object> listed;
 
-        registering.setDaemon(true);
         try {
-            synchronized (eventIdIndex) {
-                // Pause registration after its main-registry update, before its event-ID update.
+            synchronized (registryLock(bus)) {
                 registering.start();
                 awaitBlocked(registering);
-                listed = eventBus.subscribers("concurrent", String.class);
-                eventBus.post("concurrent", "during registration");
+                // A split update previously exposed the subscriber to registry queries before
+                // the ID index could route a post to it.
+                assertTrue(bus.allSubscribers().isEmpty());
+                assertEquals(0, bus.countOfSubscribers());
+                assertFalse(bus.hasSubscribers(String.class));
+                assertTrue(bus.subscribers("concurrent", String.class).isEmpty());
+                bus.post("concurrent", "during registration");
             }
         } finally {
             registering.join(5000);
@@ -115,12 +96,52 @@ public class EventBusConcurrencyTest extends TestBase {
 
         assertFalse(registering.isAlive());
         assertNull(failure.get());
-        // A query must not list a subscriber that a post issued right after it, on the same thread, misses.
-        assertTrue(listed.isEmpty(), listed.toString());
         assertNull(subscriber.lastEvent);
-        assertEquals(List.of(subscriber), eventBus.subscribers("concurrent", String.class));
-        eventBus.post("concurrent", "after registration");
+        assertEquals(List.of(subscriber), bus.allSubscribers());
+        assertEquals(List.of(subscriber), bus.subscribers("concurrent", String.class));
+        bus.post("concurrent", "after registration");
         assertEquals("after registration", subscriber.lastEvent);
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void post_whenColdRouteChangesWhileWaiting_resolvesCurrentHandlers(boolean replace) throws Exception {
+        EventBus bus = EventBus.create();
+        RegistrationSubscriber original = new RegistrationSubscriber();
+        RegistrationSubscriber replacement = new RegistrationSubscriber();
+        bus.register(original, "cold");
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+        Thread posting = Thread.ofPlatform().daemon().unstarted(() -> {
+            try {
+                bus.post("cold", "payload");
+            } catch (Throwable e) {
+                failure.set(e);
+            }
+        });
+
+        try {
+            synchronized (registryLock(bus)) {
+                posting.start();
+                awaitBlocked(posting);
+                bus.unregister(original);
+                if (replace) {
+                    bus.register(replacement, "cold");
+                }
+            }
+        } finally {
+            posting.join(5000);
+        }
+
+        assertFalse(posting.isAlive());
+        assertNull(failure.get());
+        assertNull(original.lastEvent);
+        assertEquals(replace ? "payload" : null, replacement.lastEvent);
+    }
+
+    private static Object registryLock(EventBus bus) throws ReflectiveOperationException {
+        var field = EventBus.class.getDeclaredField("routes");
+        field.setAccessible(true);
+        return field.get(bus);
     }
 
     @ParameterizedTest
@@ -144,9 +165,14 @@ public class EventBusConcurrencyTest extends TestBase {
         bus.post(a).post(b);
         CountDownLatch comparing = new CountDownLatch(2);
         CountDownLatch posted = new CountDownLatch(2);
-        a.onCompare = () -> compareAndPost(comparing, posted, bus, b);
-        b.onCompare = () -> compareAndPost(comparing, posted, bus, a);
-        runConcurrently(() -> bus.post(new EA("next")), () -> bus.post(new EB("next")));
+        // Deduplication calls equals on the incoming event. Each comparison posts the other
+        // handler's previous event, which must be suppressed without taking both locks.
+        EA nextA = new EA("next");
+        EB nextB = new EB("next");
+        nextA.onCompare = () -> compareAndPost(comparing, posted, bus, b);
+        nextB.onCompare = () -> compareAndPost(comparing, posted, bus, a);
+        runConcurrently(() -> bus.post(nextA), () -> bus.post(nextB));
+        assertEquals(0, posted.getCount(), "Both comparisons must have cross-posted");
         assertEquals(4, handler.calls.get());
     }
 
@@ -158,8 +184,9 @@ public class EventBusConcurrencyTest extends TestBase {
         EqualityEvent first = new EqualityEvent("");
         EqualityEvent next = new EqualityEvent("\u4e8b\u4ef6\ud83d\ude80");
         bus.post(first);
-        first.onCompare = () -> bus.post(next);
+        next.onCompare = () -> bus.post(next);
         bus.post(next);
+        assertNull(next.onCompare, "The comparison must have posted the same event reentrantly");
         assertEquals(List.of(first, next), handler.events);
     }
 
@@ -193,9 +220,9 @@ public class EventBusConcurrencyTest extends TestBase {
         EventBus bus = EventBus.create();
         DebugHandler handler = new DebugHandler();
         bus.register(handler);
-        var field = EventBus.class.getDeclaredField("registeredSubMap");
+        var field = EventBus.class.getDeclaredField("registrations");
         field.setAccessible(true);
-        handler.monitor = ((List<?>) ((Map<?, ?>) field.get(bus)).get(handler)).get(0);
+        handler.monitor = ((EventBus.SubIdentifier[]) ((Map<?, ?>) field.get(bus)).get(handler))[0];
         String name = EventBus.class.getName();
         var context = (org.apache.logging.log4j.core.LoggerContext) org.apache.logging.log4j.LogManager.getContext(false);
         var config = context.getConfiguration();

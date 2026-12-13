@@ -17,9 +17,17 @@ import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.AccessControlContext;
+import java.security.AccessControlException;
+import java.security.AccessController;
+import java.security.Permission;
+import java.security.Permissions;
+import java.security.PrivilegedAction;
+import java.security.ProtectionDomain;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.PropertyPermission;
 import java.util.concurrent.AbstractExecutorService;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
@@ -236,6 +244,14 @@ public class EventBusExecutorContractTest extends TestBase {
         assumeTrue(javaHome != null, "JDK 21 is required to install a security manager");
         assertProbeSucceeds(directory, "EVENTBUS_SECURITY_MANAGER_GROUP_OK", javaHome, List.of("-Djava.security.manager=allow"), true,
                 SecurityManagerThreadGroupProbe.class);
+    }
+
+    @Test
+    void post_whenSecurityManagerIsActive_firstWorkerRetainsOnlyPermissionRestrictions(@TempDir Path directory) throws Exception {
+        Path javaHome = securityManagerJavaHome();
+        assumeTrue(javaHome != null, "JDK 21-23 is required to install a security manager");
+        assertProbeSucceeds(directory, "EVENTBUS_WORKER_PERMISSIONS_OK", javaHome, List.of("-Djava.security.manager=allow"), true,
+                WorkerPermissionsProbe.class);
     }
 
     @ParameterizedTest
@@ -474,7 +490,32 @@ public class EventBusExecutorContractTest extends TestBase {
     }
 
     @Test
-    void create_whenTrackedExecutorWasCollected_dropsClearedReference() throws Exception {
+    void defaultWorker_whenCreatedByApplicationThread_doesNotInheritRequestContext() throws Exception {
+        Method factory = EventBus.class.getDeclaredMethod("newDefaultWorker", Runnable.class);
+        factory.setAccessible(true);
+        InheritableThreadLocal<Object> request = new InheritableThreadLocal<>() {
+            @Override
+            protected Object childValue(Object parentValue) {
+                throw new IllegalStateException("Copying this request into a shared worker would abort submission");
+            }
+        };
+        ClassLoader original = Thread.currentThread().getContextClassLoader();
+        try {
+            Thread.currentThread().setContextClassLoader(new ClassLoader(original) {
+            });
+            request.set(new Object());
+            Thread worker = (Thread) factory.invoke(null, (Runnable) () -> {
+            });
+            assertSame(ClassLoader.getSystemClassLoader(), worker.getContextClassLoader());
+        } finally {
+            request.remove();
+            Thread.currentThread().setContextClassLoader(original);
+        }
+    }
+
+    @ParameterizedTest(name = "alreadyTracked={0}")
+    @ValueSource(booleans = { false, true })
+    void create_whenTrackedExecutorWasCollected_dropsClearedReference(boolean alreadyTracked) throws Exception {
         Field registry = EventBus.class.getDeclaredField("HOOKED_EXECUTORS");
         registry.setAccessible(true);
         @SuppressWarnings("unchecked")
@@ -482,6 +523,10 @@ public class EventBusExecutorContractTest extends TestBase {
         WeakReference<ExecutorService> cleared = new WeakReference<>(null);
         LifecycleExecutor next = new LifecycleExecutor();
         try {
+            if (alreadyTracked) {
+                // Put the cleared reference after the live one to exercise cleanup on the duplicate path.
+                EventBus.create("already-tracked", next);
+            }
             synchronized (hooked) {
                 hooked.add(cleared);
             }
@@ -490,8 +535,7 @@ public class EventBusExecutorContractTest extends TestBase {
 
             synchronized (hooked) {
                 assertFalse(hooked.contains(cleared), "A cleared executor reference must be removed on the next registration");
-                assertTrue(hooked.stream().noneMatch(ref -> ref.get() == null));
-                assertTrue(hooked.stream().anyMatch(ref -> ref.get() == next));
+                assertEquals(1, hooked.stream().filter(ref -> ref.get() == next).count());
             }
         } finally {
             shutdownAndAwaitTermination(next);
@@ -844,8 +888,8 @@ public class EventBusExecutorContractTest extends TestBase {
     }
 
     /**
-     * Delivers synchronously on the default bus and checks that no default-executor hook exists until the first
-     * asynchronous delivery creates a worker: a registered hook would pin this library's class loader until exit.
+     * Checks that the default executor waits for the first asynchronous submission before installing
+     * its shutdown hook. The hook keeps the library's class loader reachable until exit.
      */
     public static final class LazyDefaultHookProbe {
         public static void main(String[] args) throws Exception {
@@ -862,7 +906,7 @@ public class EventBusExecutorContractTest extends TestBase {
             if (!delivered.await(5, TimeUnit.SECONDS)) {
                 System.out.println("Asynchronous event was not delivered");
             } else if (!hasShutdownHook("EventBus-default-executor-shutdown")) {
-                System.out.println("The first default worker did not install the default-executor hook");
+                System.out.println("The first default submission did not install the default-executor hook");
             } else {
                 dumpCoverageIfEnabled();
                 System.out.println("EVENTBUS_LAZY_DEFAULT_HOOK_OK");
@@ -1065,6 +1109,67 @@ public class EventBusExecutorContractTest extends TestBase {
         }
     }
 
+    /** Create the first worker under a restricted context so the test cannot observe an already pooled thread. */
+    @SuppressWarnings("removal")
+    public static final class WorkerPermissionsProbe {
+        private static final Permission READ_VERSION = new PropertyPermission("java.version", "read");
+
+        public static void main(String[] args) throws Exception {
+            EventBus bus = EventBus.create();
+            InheritableThreadLocal<String> request = new InheritableThreadLocal<>();
+            CountDownLatch delivered = new CountDownLatch(1);
+            AtomicReference<String> failure = new AtomicReference<>();
+            Subscriber<String> listener = event -> {
+                if (canReadVersion()) {
+                    failure.set("The worker lost its creator's permission restriction");
+                } else if (request.get() != null || Thread.currentThread().getContextClassLoader() != ClassLoader.getSystemClassLoader()) {
+                    failure.set("The worker inherited the application context");
+                }
+                delivered.countDown();
+            };
+            bus.register(listener, "probe", ThreadMode.THREAD_POOL_EXECUTOR);
+            System.setSecurityManager(new SecurityManager() {
+                @Override
+                public void checkPermission(Permission permission) {
+                    if (READ_VERSION.equals(permission)) {
+                        AccessController.checkPermission(permission);
+                    }
+                }
+            });
+            if (!canReadVersion()) {
+                throw new AssertionError("The unrestricted application must have the test permission");
+            }
+            Thread.currentThread().setContextClassLoader(new ClassLoader() {
+            });
+            request.set("request");
+            AccessControlContext restricted = new AccessControlContext(new ProtectionDomain[] { new ProtectionDomain(null, new Permissions()) });
+            AccessController.doPrivileged((PrivilegedAction<Void>) () -> {
+                if (canReadVersion()) {
+                    throw new AssertionError("The posting context must lack the test permission");
+                }
+                bus.post("probe", "first");
+                return null;
+            }, restricted);
+            if (!delivered.await(5, TimeUnit.SECONDS)) {
+                throw new AssertionError("The worker did not deliver the event");
+            }
+            if (failure.get() != null) {
+                throw new AssertionError(failure.get());
+            }
+            dumpCoverageIfEnabled();
+            System.out.println("EVENTBUS_WORKER_PERMISSIONS_OK");
+        }
+
+        private static boolean canReadVersion() {
+            try {
+                System.getProperty("java.version");
+                return true;
+            } catch (AccessControlException denied) {
+                return false;
+            }
+        }
+    }
+
     /**
      * Interrupts the default executor's shutdown hook while it is waiting for a still-running delivery, then records
      * coverage after that hook has preserved the interrupt and returned.
@@ -1166,8 +1271,8 @@ public class EventBusExecutorContractTest extends TestBase {
     public static final class ApplicationCode {
         public static void run(boolean defaultExecutorHook, ExecutorService executor) {
             if (defaultExecutorHook) {
-                // Building the first default worker installs the default-executor hook. The worker itself is never
-                // started: a live worker keeps its creator's context class loader by design.
+                // Calling the factory initializes DefaultExecutor and installs its hook.
+                // Leave the worker unstarted so the test isolates the hook's class-loader lifetime.
                 try {
                     java.lang.reflect.Method factory = EventBus.class.getDeclaredMethod("newDefaultWorker", Runnable.class);
                     factory.setAccessible(true);

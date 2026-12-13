@@ -27,7 +27,7 @@ A lightweight, thread-safe Java event bus for communication between loosely coup
 
 ## Installation
 
-`abacus-common` is declared with Maven's `provided` scope in this project. Applications must supply it at runtime; add both dependencies explicitly.
+`abacus-common` has Maven's `provided` scope in this project. Applications must supply it at runtime. The examples use the versions in this checkout's `pom.xml`.
 
 ### Maven
 
@@ -36,7 +36,12 @@ A lightweight, thread-safe Java event bus for communication between loosely coup
     <dependency>
         <groupId>com.landawn.abacus</groupId>
         <artifactId>abacus-event-bus</artifactId>
-        <version>1.1.1</version>
+        <version>1.1.2</version>
+    </dependency>
+    <dependency>
+        <groupId>com.landawn.abacus</groupId>
+        <artifactId>abacus-common</artifactId>
+        <version>8.3.6</version>
     </dependency>
 </dependencies>
 ```
@@ -49,7 +54,8 @@ repositories {
 }
 
 dependencies {
-    implementation 'com.landawn.abacus:abacus-event-bus:1.1.1'
+    implementation 'com.landawn.abacus:abacus-event-bus:1.1.2'
+    implementation 'com.landawn.abacus:abacus-common:8.3.6'
 }
 ```
 
@@ -141,7 +147,7 @@ bus.unregister(listener);
 
 Subscriber methods must be public, non-static, and accept exactly one parameter. Use `void` methods; return values are not used. Primitive parameters are matched through their boxed types, so an `int` handler can receive an `Integer` event.
 
-Non-public annotated instance methods are ignored. Annotated static methods are rejected even when non-public. A public annotated method with zero or multiple parameters also causes registration to fail. If discovery finds no usable handlers, registration fails.
+Registration ignores non-public annotated instance methods and static interface methods. It rejects annotated static class methods of any visibility, public annotated instance methods with the wrong number of parameters, and subscribers with no usable handlers.
 
 ### Lambdas and method references
 
@@ -163,7 +169,7 @@ try {
 }
 ```
 
-**Lambdas and method references require a non-empty event ID.** Their generic payload type is generally erased to `Object` at runtime, so the bus cannot use `Subscriber<String>` alone to enforce a String-only channel. Post a consistent payload type to that ID; an incompatible payload can cause a cast failure inside the callback, which is logged.
+**Lambdas and method references targeting `Subscriber<E>` directly require a non-empty event ID.** The runtime class loses the type argument, so the bus attempts to deliver every event on that ID. Use one payload type per ID to avoid cast failures inside the callback. A lambda targeting a specialized interface such as `interface TextListener extends Subscriber<String> {}` preserves its type and can register without an ID.
 
 A concrete or anonymous implementation can preserve its generic event type and register without an ID:
 
@@ -187,15 +193,25 @@ bus.unregister(numbers);
 
 An unannotated `Subscriber` whose resolved event type is `Object` also requires a non-empty event ID, even if it is a named class. Annotate its `on` method if you need an explicit catch-all subscriber without an ID.
 
-The options `sticky`, `strictEventType`, `intervalMillis`, and `deduplicate` are available only through `@Subscribe`. A plain lambda cannot configure them. An implementation of `Subscriber<E>` can annotate its `on(E)` method to use them.
+Configure `sticky`, `strictEventType`, `intervalMillis`, and `deduplicate` on `@Subscribe`. You can annotate the `on(E)` implementation or redeclare and annotate it in a specialized subinterface used as a lambda target.
 
 ### Inheritance and generics
 
 Discovery includes annotated methods declared in superclasses and interfaces. Generic event types are resolved through the concrete subscriber's class and interface hierarchy. For example, a subclass specializing a handler's `T` to `String` receives String events.
 
-An overridden handler is registered once using the most-specific annotation declaration. An unannotated override can inherit subscription metadata from an annotated ancestor. Class declarations take precedence over interface declarations. Conflicting annotations on unrelated interfaces cause `IllegalArgumentException`; add an annotated override to resolve the conflict.
+An overridden handler is registered once using the most specific annotated declaration. An unannotated override can inherit subscription metadata from an annotated ancestor. Class declarations take precedence over interface declarations. If unrelated interfaces specify different settings or resolved event types for one handler, registration throws `IllegalArgumentException`. Annotate the override to resolve the conflict.
 
 Unannotated overloads named `on` do not become handlers just because the class implements `Subscriber`. Only the interface callback and explicitly annotated methods are discovered.
+
+If a JDK dynamic proxy inherits both `Subscriber<String>.on(T)` and an annotated `on(String)` from separate interfaces, the bus uses the annotated callback once. Independent overloads such as `on(Number)` can still subscribe to their own channels.
+
+The same rule applies when one interface declares a raw parameter. For example, a proxy that inherits `Subscriber<List<String>>` and an annotated `on(List)` uses the annotated callback once.
+
+Proxy interfaces that directly declare `on(List<String>)`, `on(List<Integer>)`, or `<T extends List> void on(T)` share one method after erasure, `on(List)`. Matching annotations result in one delivery. Conflicting annotations cause registration to fail.
+
+Suppose a subinterface specializes an unbounded `T` to `List<String>` without overriding `handle(T)`. A separate `handle(List<Integer>)` can use a different event ID. The two methods erase to `handle(Object)` and `handle(List)`. At delivery time both accept any `List`. The bus does not inspect list elements.
+
+If the subinterface overrides the inherited method with `handle(List<String>)`, the compiler generates a bridge from `handle(Object)` to `handle(List)`. The proxy now shares one callback with `handle(List<Integer>)`, even when the override is unannotated. When the inherited and sibling annotations agree, the bus invokes `handle(List)` once in either interface order.
 
 ## Event IDs and type matching
 
@@ -218,6 +234,8 @@ IDs are exact, case-sensitive strings. There is no wildcard or prefix matching. 
 ### Runtime type rules
 
 By default, a handler accepts an event when its parameter type is assignable from the event's runtime class. A `Number` handler receives `Integer` and `Double`; an interface handler receives compatible implementations.
+
+Queries treat primitive value types like their wrappers. An `int.class` query matches the same handlers and retained events as `Integer.class`. Array component types stay distinct, so an `int[]` handler cannot receive an `Integer[]`. A `void.class` query has no matches.
 
 With `strictEventType = true`, the parameter type must equal the runtime class. A strict `Number` handler does not receive `Integer` or `Double` objects. A strict interface handler cannot match an implementing object's concrete runtime class.
 
@@ -288,6 +306,8 @@ An executor determines where and how callbacks run. A direct executor such as `R
 
 On a standard JVM, buses created without an explicit executor share a pool with daemon workers and an unbounded queue. Queued work does not keep the JVM alive. Its shutdown hook allows up to 120 seconds for draining, but application correctness should not depend on completion during JVM exit. The Android platform branch uses the executor supplied by `AndroidUtil`.
 
+Shared JVM workers start with the system context class loader and do not inherit the posting thread's `InheritableThreadLocal` values. Callbacks should restore any thread state they change. Supply a custom executor if subscribers depend on an application class loader or request context.
+
 A caller-supplied `ExecutorService` is tracked weakly by a shared JVM shutdown hook. At JVM exit, that hook calls `shutdown()` on tracked services and waits up to 60 seconds in total. A plain `Executor` is not shut down by the bus. For predictable application shutdown, stop publishers and close or shut down your owned executor explicitly; the bus has no flush or await-completion API.
 
 For workloads that can outpace consumers, choose an executor with suitable queue capacity and rejection behavior. Executor rejection is logged by public posting methods; they do not return a delivery result or retry rejected work. A policy that silently discards tasks can lose events without informing the bus and can still advance throttling or deduplication history.
@@ -334,6 +354,7 @@ bus.unregister(listener);
 - Retention uses **event object identity**, not `equals()` or event class. Multiple distinct objects of the same class and ID are retained, including objects that compare equal.
 - Posting the same object again updates its retained ID and performs another live post. That object has only one retained entry, so reposting it under another ID moves its retained channel.
 - Every retained event matching a sticky handler's ID and type is considered for replay. Replay uses that handler's thread mode, throttling, and deduplication settings.
+- Reposting an instance on the same ID can deliver both the live post and a replay still due from an earlier post. Removing it or moving it to another ID before its turn skips that earlier replay. Callbacks already selected or queued can still run.
 - Replay order is unspecified. With throttling enabled, an initial replay can suppress other retained events considered immediately afterward.
 - Registration and a concurrent sticky post coordinate their delivery decisions to avoid duplicate delivery from both live posting and replay for that registration/post race. This is not a retry or durable-delivery guarantee.
 - Events remain retained until explicitly removed. There is no automatic expiration or latest-value-per-channel replacement. Unregistering a subscriber does not remove sticky events.
@@ -410,12 +431,13 @@ Filtering decisions are atomic under concurrency, but accepted callbacks can ove
 | `allSubscribers()` | All registered subscriber instances. |
 | `countOfSubscribers()` | Number of registered instances, not number of handler methods. |
 | `hasSubscribers(eventType)` | Whether any handler accepts that event type, **ignoring event IDs**. |
+| `hasSubscribers(eventId, eventType)` | Whether a handler accepts that type on a specific ID. Use `null` or `""` for posts without an ID. |
 
 For example, `subscribers("orders", Integer.class)` includes a non-strict `Number` handler on `"orders"`, but excludes a strict `Number` handler. Each subscriber object appears at most once in a query result even if several of its methods match.
 
 Query lists are snapshots with unspecified order. Changing a returned list does not change the bus, and later registry changes do not update an earlier list. The objects inside the lists remain the original instances.
 
-These queries inspect routing eligibility, not whether throttling, deduplication, or executor availability will allow a particular delivery. They are also snapshots under concurrency. To check a channel, use `subscribers(eventId, eventType)`; `hasSubscribers(eventType)` alone does not establish that a post to that channel has a recipient.
+Each query reports a snapshot of routing eligibility. Throttling, deduplication and executor availability can still prevent delivery. Use `hasSubscribers(eventId, eventType)` to check a channel without building a result list.
 
 ## API reference
 
@@ -446,6 +468,7 @@ All signatures below are public. Factories are static; the remaining methods ope
 | `allSubscribers()` | `List<Object>` | All registered instances. |
 | `countOfSubscribers()` | `int` | Count registered instances. |
 | `hasSubscribers(Class<?> eventType)` | `boolean` | Check type compatibility across all channels. |
+| `hasSubscribers(String eventId, Class<?> eventType)` | `boolean` | Check type compatibility on one channel. |
 | `<T> stickyEvents(Class<T> eventType)` | `List<T>` | Compatible retained events without an ID. |
 | `<T> stickyEvents(String eventId, Class<T> eventType)` | `List<T>` | Compatible retained events on one channel. |
 | `removeStickyEvent(Object event)` | `boolean` | Remove an unqualified retained object by identity. |
@@ -485,8 +508,8 @@ The supported delivery modes are `ThreadMode.DEFAULT` and `ThreadMode.THREAD_POO
 | Null subscriber passed to `register` | `IllegalArgumentException`. |
 | Null executor passed to `create(identifier, executor)` | `IllegalArgumentException`. |
 | Null event type passed to a subscriber query, sticky query, or type-based sticky removal | `IllegalArgumentException`. |
-| No usable subscriber method, conflicting inherited annotations, or unsupported registration thread mode | `IllegalArgumentException`. |
-| Annotated static method or public annotated method with invalid parameter count | `RuntimeException` during registration. |
+| No usable subscriber method, conflicting inherited settings or event types, or unsupported registration thread mode | `IllegalArgumentException`. |
+| Annotated static class method or public annotated instance method with invalid parameter count | `IllegalArgumentException` during registration. |
 | Lambda or other unannotated Object-typed `Subscriber` registered without a non-empty ID | `IllegalStateException`. |
 | Subscriber callback throws | Caught and logged; other matching handlers can still receive the event. |
 | Executor submission throws an exception such as `RejectedExecutionException` | Public posting and sticky replay log it and continue to other deliveries. |
@@ -510,7 +533,7 @@ Delivery failures are reported through the logging facade in abacus-common. `pos
 | Some rapid or repeated posts disappear | Check `intervalMillis`, `deduplicate`, and executor rejection or discard policy. |
 | Sticky replay returns several old values | Retention is by object identity; remove obsolete entries explicitly. |
 | Removing an equal sticky value returns false | Pass the original object instance and its currently retained ID. |
-| `hasSubscribers()` is true but posting finds no recipient | It ignores IDs. Inspect `subscribers(eventId, eventType)`. |
+| `hasSubscribers(eventType)` is true but posting finds no recipient | This overload ignores IDs. Check `hasSubscribers(eventId, eventType)` for the intended channel. |
 | `NoClassDefFoundError` for abacus utility classes | Include abacus-common on the runtime classpath. |
 
 ## Building and testing

@@ -142,6 +142,12 @@ public class EventBusRegistrationTest extends TestBase {
     @Test
     void register_whenSubscriberIsNull_rejectsArgument() {
         assertThrows(IllegalArgumentException.class, () -> eventBus.register(null));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Object) null, "id"));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register(null, ThreadMode.DEFAULT));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Object) null, "id", ThreadMode.DEFAULT));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Subscriber<?>) null, "id"));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Subscriber<?>) null, "id", ThreadMode.DEFAULT));
+        assertEquals(0, eventBus.countOfSubscribers());
     }
 
     @ParameterizedTest(name = "privateMethod={0}")
@@ -149,7 +155,7 @@ public class EventBusRegistrationTest extends TestBase {
     void register_whenAnnotatedMethodIsStatic_rejectsRegardlessOfVisibility(boolean privateMethod) {
         Object subscriber = privateMethod ? new PrivateStaticAnnotatedSubscriber() : new StaticAnnotatedSubscriber();
 
-        RuntimeException failure = assertThrows(RuntimeException.class, () -> eventBus.register(subscriber));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
 
         assertTrue(failure.getMessage().contains("must not be static"), failure.getMessage());
         assertTrue(eventBus.allSubscribers().isEmpty());
@@ -176,7 +182,7 @@ public class EventBusRegistrationTest extends TestBase {
         }
         Object subscriber = parameterCount == 0 ? new NoParameters() : new TwoParameters();
 
-        RuntimeException failure = assertThrows(RuntimeException.class, () -> eventBus.register(subscriber));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
 
         assertTrue(failure.getMessage().contains(parameterCount + " parameters"), failure.getMessage());
         assertTrue(eventBus.allSubscribers().isEmpty(), "Invalid methods must not leave partial registrations");

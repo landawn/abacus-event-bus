@@ -20,6 +20,8 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.lang.reflect.ParameterizedType;
+import java.lang.reflect.Proxy;
+import java.lang.reflect.Type;
 import java.lang.reflect.TypeVariable;
 import java.lang.reflect.WildcardType;
 import java.security.AccessController;
@@ -29,7 +31,6 @@ import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.IdentityHashMap;
-import java.util.Iterator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -38,7 +39,6 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
 import java.util.concurrent.ForkJoinPool;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
@@ -57,79 +57,59 @@ import com.landawn.abacus.util.Strings;
 import com.landawn.abacus.util.ThreadMode;
 import com.landawn.abacus.util.cs;
 
-// DO NOT try to move me out of this project. Somebody tried and gave up then. I'm small. I stay here.
-
 /**
- * A publish-subscribe event bus that simplifies communication between components.
- * It allows components to communicate without requiring explicit references to one another,
- * thus promoting loose coupling.
+ * Routes events to {@link Subscriber} instances and public methods annotated with {@link Subscribe}.
+ * A handler must accept the runtime event type and match the event ID exactly. A null or empty ID
+ * selects handlers without an ID. Registrations and sticky events belong to one bus, even when
+ * several buses share the same {@link #identifier() label}.
  *
- * <p>Supported features:</p>
- * <ul>
- *   <li>Event delivery to subscribers matched by event type hierarchy.</li>
- *   <li>Sticky events that persist and are replayed to subscriber methods declaring
- *       {@code @Subscribe(sticky = true)} when they register.</li>
- *   <li>Thread mode control for synchronous or asynchronous event delivery.</li>
- *   <li>Event filtering by event ID.</li>
- *   <li>Interval-based throttling and deduplication of consecutive equal events.</li>
- * </ul>
+ * <p>Type queries treat primitive value types as their wrappers. For example, {@code int.class}
+ * matches the same events as {@code Integer.class}. Array types retain their component types,
+ * so {@code int[]} and {@code Integer[]} are distinct. The special type {@code void.class}
+ * never matches a handler or a retained event.</p>
  *
- * <p>Subscribers can be registered in two ways:</p>
- * <ol>
- *   <li>By implementing the {@link Subscriber} interface (suitable for lambda expressions).</li>
- *   <li>By annotating public instance methods with {@link Subscribe}.</li>
- * </ol>
- *
- * <p><b>Usage Examples:</b></p>
  * <pre>{@code
- * // Subscriber using the Subscriber interface (lambda-friendly)
- * final Subscriber<String> strSubscriber = event -> System.out.println("Received: " + event);
+ * record Status(String value) {}
  *
- * // Subscriber using the @Subscribe annotation
- * final Object annotatedSubscriber = new Object() {
- *     @Subscribe(threadMode = ThreadMode.THREAD_POOL_EXECUTOR)
- *     public void handleEvent(String event) {
- *         System.out.println("Handled: " + event);
+ * class Listener {
+ *     @Subscribe(eventId = "service", sticky = true)
+ *     public void onStatus(Status status) {
+ *         System.out.println(status.value());
  *     }
- * };
+ * }
  *
- * EventBus eventBus = EventBus.getDefault();
- * eventBus.register(strSubscriber, "myEventId");
- * eventBus.register(annotatedSubscriber);
- *
- * eventBus.post("Hello World");
- * eventBus.post("myEventId", "Targeted Event");
- * final String stickyMessage = "Sticky Message";
- * eventBus.postSticky(stickyMessage);
- *
- * eventBus.unregister(strSubscriber);
- * eventBus.unregister(annotatedSubscriber);
- * // Sticky events are removed by identity, so pass the instance that was posted;
- * // otherwise the default bus retains it for the life of the JVM.
- * eventBus.removeStickyEvent(stickyMessage);
+ * EventBus bus = EventBus.create();
+ * Listener listener = new Listener();
+ * Status initial = new Status("starting");
+ * bus.postSticky("service", initial);
+ * bus.register(listener);                     // prints "starting" during replay
+ * bus.post("service", new Status("ready"));   // prints "ready"
+ * bus.unregister(listener);
+ * bus.removeStickyEvent("service", initial);  // removal uses object identity
  * }</pre>
  *
- * <p>This class is thread-safe and can be used in multi-threaded environments. Filtering atomically
- * accepts or suppresses delivery attempts; it does not serialize subscriber callbacks. Accepted
- * callbacks may execute concurrently when events are posted from multiple threads, and
- * {@link ThreadMode#THREAD_POOL_EXECUTOR} callbacks may also run concurrently and out of posting order
- * even when every event is posted from a single thread.</p>
+ * <p>Delivery is synchronous by default. Use {@link Subscribe} for executor delivery, strict type
+ * matching, sticky replay, throttling or deduplication. A registration can override the event ID and
+ * thread mode of every handler on one subscriber.</p>
  *
- * <p>Logging uses an event or subscriber's normal string description when available. If describing
- * that object throws an exception, diagnostics fall back to its class name and identity hash so
- * the description failure does not interrupt registration or event delivery.</p>
+ * <p>This class is thread-safe. Each post uses a snapshot of the handlers for its ID. Concurrent
+ * posts can invoke the same handler concurrently. Executor callbacks can also overlap or run out
+ * of order when all posts come from one thread. Callback failures are logged as described in
+ * {@link #post(String, Object)}. If a diagnostic description throws an exception, assertion error,
+ * linkage error or stack overflow, logging falls back to the class name and identity hash.</p>
  *
- * <p>Subscriber event types are resolved through generic superclasses and interfaces; parameterized
- * event types are matched by their raw class. Overridden handlers are registered once, using the
- * most-specific {@code @Subscribe} declaration. Class declarations take precedence over interface
- * declarations. Conflicting annotations on unrelated interfaces require an annotated override and
- * otherwise cause registration to throw {@link IllegalArgumentException}. Unannotated overloads of
- * {@code on} do not become handlers merely because the class implements {@link Subscriber}.</p>
+ * <p>Discovery resolves generic parameters through superclasses and interfaces. Parameterized
+ * events match by raw class. An overridden handler is registered once using the most specific
+ * annotated declaration. Class declarations take precedence over interfaces. If unrelated interfaces
+ * specify different settings or resolved event types for one handler, an annotated override must
+ * resolve the conflict. Compiler bridges and unannotated overloads of {@link Subscriber#on(Object)}
+ * add no handlers. For JDK dynamic proxies, equivalent callback declarations inherited from
+ * multiple interfaces use the same rules as a concrete implementation.</p>
  *
  * @see Subscriber
  * @see Subscribe
  */
-public class EventBus {
+public final class EventBus {
 
     private static final Logger logger = LoggerFactory.getLogger(EventBus.class);
 
@@ -143,140 +123,72 @@ public class EventBus {
         }
     };
 
-    private static final Executor DEFAULT_EXECUTOR;
-
-    /** The pool behind {@link #DEFAULT_EXECUTOR}; {@code null} on Android, which uses the platform's pool instead. */
-    private static final ThreadPoolExecutor DEFAULT_POOL;
-
-    /** Thread group for {@link #newDefaultWorker}; {@code null} on Android, which does not use that factory. */
-    private static final ThreadGroup DEFAULT_WORKER_GROUP = IOUtil.IS_PLATFORM_ANDROID ? null : topLevelThreadGroup();
-
-    private static final AtomicInteger DEFAULT_WORKER_NUMBER = new AtomicInteger();
-
-    static {
-        if (IOUtil.IS_PLATFORM_ANDROID) {
-            DEFAULT_POOL = null;
-            DEFAULT_EXECUTOR = AndroidUtil.getThreadPoolExecutor();
-        } else {
-            // Daemon workers plus a 120-second delayed shutdown hook (see DefaultExecutorShutdownHook). A non-daemon
-            // pool pinned the JVM after the first asynchronous delivery: the hook can only run once the JVM starts
-            // exiting, which a live non-daemon worker prevents.
-            //
-            // Workers join the top-level thread group, not the initializing thread's: Executors.defaultThreadFactory()
-            // captured that group for the life of the pool, and an application-defined ThreadGroup subclass would
-            // have pinned its class loader. Like that factory's threads, a worker still inherits the context class
-            // loader, inheritable thread-locals and (on JDK 21-23) access-control context of the posting thread that
-            // created it, keeping them for its whole life - not just until it idles out, since a worker kept busy by
-            // other posters never times out. Not inheriting would change the context class loader subscribers see;
-            // getDefault() documents the limitation and the custom-executor alternative.
-            final ThreadPoolExecutor threadPoolExecutor = new ThreadPoolExecutor(//
-                    N.max(8, IOUtil.CPU_CORES), // coreThreadPoolSize
-                    N.max(64, IOUtil.CPU_CORES), // maxThreadPoolSize
-                    180L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), EventBus::newDefaultWorker);
-
-            // With an unbounded queue the pool never grows past its core size, so without this the
-            // N.max(8, cores) core workers would live for the rest of the JVM once started.
-            threadPoolExecutor.allowCoreThreadTimeOut(true);
-
-            DEFAULT_POOL = threadPoolExecutor;
-            DEFAULT_EXECUTOR = Executors.unconfigurableExecutorService(threadPoolExecutor);
-        }
-    }
+    private static final Executor DEFAULT_EXECUTOR = IOUtil.IS_PLATFORM_ANDROID ? AndroidUtil.getThreadPoolExecutor()
+            : task -> DefaultExecutor.POOL.execute(task);
 
     /**
-     * Installs the default executor's 120-second drain hook when this holder is initialized, which
-     * {@link #newDefaultWorker} triggers before the pool's first worker exists - so every worker that can run a
-     * delivery is covered. A registered hook is held by the JVM until exit and keeps this library's class loader
-     * reachable; installing it lazily means an application that only ever delivers synchronously registers no hook
-     * at all, so a copy of this library bundled in a redeployable application (a web application, say) can be
-     * unloaded with it.
+     * The first default submission creates the pool and installs its drain hook before starting a worker.
+     * Synchronous and custom-executor users avoid allocating this pool. They also avoid its shutdown hook,
+     * which would keep the library's class loader reachable until JVM exit.
      */
-    private static final class DefaultExecutorShutdownHook {
+    private static final class DefaultExecutor {
+        static final ThreadGroup WORKER_GROUP = topLevelThreadGroup();
+        static final AtomicInteger WORKER_NUMBER = new AtomicInteger();
+        static final ThreadPoolExecutor POOL;
+
         static {
+            // An unbounded queue never grows the pool past its core size.
+            final int workers = Math.max(8, IOUtil.CPU_CORES);
+            POOL = new ThreadPoolExecutor(workers, workers, 180L, TimeUnit.SECONDS, new LinkedBlockingQueue<>(), EventBus::newDefaultWorker);
+            POOL.allowCoreThreadTimeOut(true);
+
             try {
-                // The same drain as MoreExecutors.getExitingExecutorService(pool, 120, SECONDS), but its hook
-                // thread was created by the calling thread and so pinned that thread's context class loader and
-                // inheritable thread-locals (e.g. a web application's) until JVM exit.
                 Runtime.getRuntime().addShutdownHook(newShutdownHookThread(() -> {
-                    DEFAULT_POOL.shutdown();
+                    POOL.shutdown();
 
                     try {
                         //noinspection ResultOfMethodCallIgnored
-                        DEFAULT_POOL.awaitTermination(120, TimeUnit.SECONDS);
+                        POOL.awaitTermination(120, TimeUnit.SECONDS);
                     } catch (final InterruptedException e) {
                         Thread.currentThread().interrupt();
                     }
                 }, "EventBus-default-executor-shutdown"));
             } catch (final IllegalStateException | SecurityException e) {
-                // IllegalStateException: the JVM is already shutting down, so there is nothing left to wait for.
-                // SecurityException: a security manager denies RuntimePermission("shutdownHooks"); queued daemon
-                // deliveries may then be abandoned at exit. Either way this initializer runs inside the pool's thread
-                // factory, so failing would abort the post and leave every later worker creation failing with
-                // NoClassDefFoundError.
+                // The JVM is exiting or denies shutdown hooks. Keep the pool usable without a drain guarantee.
             }
-        }
-
-        private DefaultExecutorShutdownHook() {
-        }
-
-        /** Does nothing itself: the first call initializes this class, which installs the hook exactly once. */
-        static void ensureInstalled() {
-            // Class initialization does the work.
         }
     }
 
-    private final Map<Object, List<SubIdentifier>> registeredSubMap = new IdentityHashMap<>();
-
-    /**
-     * The handlers without an effective event ID, maintained incrementally under {@link #registeredSubMap}'s monitor
-     * so that rebuilding {@link #noEventIdSubs} copies one set instead of rescanning every registration: registering
-     * n subscribers interleaved with posts would otherwise cost O(n) map traversals each.
-     */
-    private final Set<SubIdentifier> noEventIdSubSet = new LinkedHashSet<>();
-
-    /**
-     * Handlers with an effective event ID, by that ID. All mutations happen under this map's monitor; it is a
-     * concurrent map only so that a post to an ID with no handlers can find that out without taking the monitor.
-     */
-    private final Map<String, Set<SubIdentifier>> registeredEventIdSubMap = new ConcurrentHashMap<>();
-
-    private final Map<Object, String> stickyEventMap = new IdentityHashMap<>();
-
     private final String identifier;
-
     private final Executor executor;
 
-    /** Cached delivery snapshots of {@link #registeredEventIdSubMap}, built and invalidated under that map's monitor. */
-    private final Map<String, SubIdentifier[]> listOfEventIdSubMap = new ConcurrentHashMap<>();
-
     /**
-     * Cached delivery snapshot of the handlers without an effective event ID - the only ones a post without an ID
-     * can reach - built and invalidated under {@link #registeredSubMap}'s monitor; {@code null} when stale.
+     * The routes monitor guards registration, route changes and sticky retention. Selecting a live
+     * sticky delivery and selecting replay both use this lock, so a concurrently registered handler
+     * is considered exactly once. All callbacks, including executor submission, run outside the lock.
+     * Ordinary posts can read a published snapshot or observe an absent ID without taking the lock.
      */
-    private volatile SubIdentifier[] noEventIdSubs = null;
+    private final Map<String, Route> routes = new ConcurrentHashMap<>();
+    private final Route unqualifiedRoute = new Route();
+    private final Map<Object, SubIdentifier[]> registrations = new IdentityHashMap<>(4);
 
-    /**
-     * Cached copy of {@link #stickyEventMap} for register's replay, built under that map's monitor and cleared there by
-     * every sticky mutation; {@code null} when stale. A published copy is never modified (concurrent replays iterate it
-     * without a lock) and each rebuild is a new map, which {@link #isStillRetained} relies on.
-     */
-    private volatile Map<Object, String> mapOfStickyEvent = null;
+    /** Keeping the snapshot with its handlers avoids a second map and a second lookup on an absent ID. */
+    private static final class Route {
+        final Set<SubIdentifier> handlers = new LinkedHashSet<>(2);
+        volatile SubIdentifier[] snapshot;
+    }
 
-    /**
-     * Serializes the decision points of {@link #register} (make a subscriber visible + snapshot the
-     * sticky events to replay) against {@link #postSticky} (record the sticky event + resolve its
-     * delivery list). Holding this single lock across those two short critical sections (never across
-     * the actual {@code dispatch(...)}, which may run subscriber code) guarantees that a sticky event
-     * is delivered to a concurrently-registering subscriber exactly once (at most once if the handler's
-     * interval or deduplication filter suppresses it) — either by {@code postSticky}'s
-     * own delivery (if the subscriber was already visible) or by {@code register}'s replay (if the event
-     * was already recorded), but never both. It also makes each {@code register}/{@code unregister} update
-     * of {@code registeredSubMap} plus {@code registeredEventIdSubMap} one transaction: without it, an
-     * unregister interleaved between register's two map updates would leave an event-ID entry for a
-     * subscriber that is no longer registered. It is always the outermost lock, so it cannot deadlock with
-     * {@code registeredSubMap} / {@code registeredEventIdSubMap} / {@code stickyEventMap}.
-     */
-    private final Object stickyDeliveryLock = new Object();
+    /** Each uninterrupted retention under one ID has its own identity, even if the event is later reused. */
+    private record StickyEvent(Object event, String eventId) {
+        boolean matches(final String id, final Class<?> type) {
+            return N.equals(eventId, id) && type.isInstance(event);
+        }
+    }
+
+    private Map<Object, StickyEvent> stickyEventMap = new IdentityHashMap<>(0);
+
+    /** Registrations and queries can share this immutable array until the retained set changes. */
+    private StickyEvent[] stickySnapshot;
 
     /**
      * Caller-supplied {@link ExecutorService}s to shut down at JVM exit, compared by identity. Held weakly so a
@@ -302,51 +214,15 @@ public class EventBus {
     private static final Thread SHUTDOWN_PROBE = newShutdownHookThread(() -> {
     }, "EventBus-shutdown-probe");
 
-    private static final EventBus INSTANCE = new EventBus("default");
+    private static final EventBus INSTANCE = new EventBus("default", DEFAULT_EXECUTOR);
 
-    /**
-     * Creates a new {@code EventBus} instance with a randomly generated identifier.
-     * This {@code EventBus} will use the default executor for asynchronous event delivery; on a standard JVM its
-     * worker threads are daemon threads, so queued asynchronous deliveries never keep the JVM alive (see
-     * {@link #getDefault()} for shutdown, worker-thread and Android behavior).
-     */
-    private EventBus() {
-        this(Strings.uuidWithoutHyphens());
-    }
-
-    /**
-     * Creates a new {@code EventBus} instance with the specified identifier.
-     * This {@code EventBus} will use the default executor for asynchronous event delivery; on a standard JVM its
-     * worker threads are daemon threads, so queued asynchronous deliveries never keep the JVM alive (see
-     * {@link #getDefault()} for shutdown, worker-thread and Android behavior).
-     *
-     * @param identifier a label for this {@code EventBus}, returned by {@link #identifier()}; it need not be unique and may be {@code null}
-     */
-    private EventBus(final String identifier) {
-        this(identifier, DEFAULT_EXECUTOR);
-    }
-
-    /**
-     * Creates a new {@code EventBus} instance with the specified identifier and executor.
-     * The executor is used for asynchronous event delivery when {@link ThreadMode#THREAD_POOL_EXECUTOR} is specified.
-     * If a caller-supplied executor (that is, one other than the shared default executor and
-     * {@link ForkJoinPool#commonPool()}) is an {@link ExecutorService}, it is added to a weakly-held, process-wide
-     * registry whose single JVM shutdown hook (registered on first use) calls {@code shutdown()} on every registered
-     * executor and then waits up to 60 seconds in total for them to terminate. Creating a bus while the JVM is
-     * already shutting down, or while a security manager denies {@code RuntimePermission("shutdownHooks")},
-     * registers nothing. No hook is registered here for the shared default executor, the common pool, or a plain
-     * {@link Executor}.
-     *
-     * @param identifier a label for this {@code EventBus}, returned by {@link #identifier()}; it need not be unique and may be {@code null}
-     * @param executor the executor to use for asynchronous event delivery, or {@code null} to use the default executor
-     */
     private EventBus(final String identifier, final Executor executor) {
         this.identifier = identifier;
-        this.executor = executor == null ? DEFAULT_EXECUTOR : executor;
+        this.executor = executor;
 
         // The common pool cannot be shut down, and on JDK 19+ its awaitTermination is awaitQuiescence: the hook thread
         // would run unrelated common-pool tasks itself and hold up JVM exit until the whole pool went idle.
-        if (executor != DEFAULT_EXECUTOR && executor != ForkJoinPool.commonPool() && executor instanceof ExecutorService executorService) {
+        if (executor != DEFAULT_EXECUTOR && executor instanceof ExecutorService executorService && executor != ForkJoinPool.commonPool()) {
             trackForShutdown(executorService);
         }
     }
@@ -362,12 +238,10 @@ public class EventBus {
         synchronized (HOOKED_EXECUTORS) {
             // By identity, not equals() (as a WeakHashMap would): a distinct executor service that merely equals
             // a tracked one must be tracked too. No application code runs under this process-wide lock.
-            for (final Iterator<WeakReference<ExecutorService>> iter = HOOKED_EXECUTORS.iterator(); iter.hasNext();) {
-                final ExecutorService tracked = iter.next().get();
-
-                if (tracked == null) {
-                    iter.remove();
-                } else if (tracked == executorService) {
+            // Compact in one pass, including stale entries after a frequently reused executor.
+            HOOKED_EXECUTORS.removeIf(ref -> ref.refersTo(null));
+            for (final WeakReference<ExecutorService> ref : HOOKED_EXECUTORS) {
+                if (ref.refersTo(executorService)) {
                     return;
                 }
             }
@@ -394,17 +268,19 @@ public class EventBus {
     }
 
     /**
-     * Builds a daemon worker for {@link #DEFAULT_EXECUTOR}, first installing that executor's shutdown hook if no
-     * worker has been built before. {@code new Thread} copies the creating thread's priority, so a poster running
-     * above or below normal priority would otherwise leave the worker there for its whole life.
+     * Builds a daemon worker for {@link #DEFAULT_EXECUTOR}. A non-daemon worker would prevent the JVM
+     * from reaching the shutdown hook that drains the pool.
      *
      * @param task the worker's runnable
      * @return an unstarted daemon thread at {@link Thread#NORM_PRIORITY}
      */
+    @SuppressWarnings("removal")
     private static Thread newDefaultWorker(final Runnable task) {
-        DefaultExecutorShutdownHook.ensureInstalled();
-
-        final Thread t = new Thread(DEFAULT_WORKER_GROUP, task, "EventBus-worker-" + DEFAULT_WORKER_NUMBER.incrementAndGet(), 0);
+        final ThreadGroup group = DefaultExecutor.WORKER_GROUP;
+        final String name = "EventBus-worker-" + DefaultExecutor.WORKER_NUMBER.incrementAndGet();
+        // Preserve the poster's permission restrictions when a security manager is active. Otherwise a
+        // long-lived worker must not keep the poster's application loader via its access-control context.
+        final Thread t = System.getSecurityManager() == null ? newIsolatedThread(group, task, name) : new Thread(group, task, name, 0, false);
         t.setDaemon(true);
 
         if (t.getPriority() != Thread.NORM_PRIORITY) {
@@ -415,8 +291,8 @@ public class EventBus {
     }
 
     /**
-     * Creates a JVM shutdown-hook thread that does not inherit the creating thread's context class loader,
-     * inheritable thread-local values, access-control context or thread group. A registered hook lives until JVM
+     * Creates a JVM shutdown-hook thread without inheriting the creating thread's context class loader,
+     * inheritable thread-local values or access-control context. A registered hook lives until JVM
      * exit, so inheriting them would pin, for example, the class loader of whichever web application first touched
      * this class. Not inheriting also means constructing the thread runs no application
      * {@link InheritableThreadLocal#childValue(Object)} callbacks. The JDK gives a non-inheriting thread the system
@@ -427,13 +303,16 @@ public class EventBus {
      * @param name the hook thread's name
      * @return the unstarted hook thread
      */
-    @SuppressWarnings("removal")
     private static Thread newShutdownHookThread(final Runnable task, final String name) {
+        return newIsolatedThread(topLevelThreadGroup(), task, name);
+    }
+
+    @SuppressWarnings("removal")
+    private static Thread newIsolatedThread(final ThreadGroup group, final Runnable task, final String name) {
         // On JDK 21-23 every thread also captures the access-control context of the creating stack, even without a
-        // security manager. A hook built while application code is on the stack (say, a web application's first
-        // call to getDefault()) would then pin that application's class loader through its protection domain.
-        // doPrivileged stops the capture at this frame; from JDK 24 it simply runs the action.
-        return AccessController.doPrivileged((PrivilegedAction<Thread>) () -> new Thread(topLevelThreadGroup(), task, name, 0, false));
+        // security manager. Limit capture to the library's protection domain. Only construct the thread inside
+        // doPrivileged, never run the task there. From JDK 24 doPrivileged simply runs the action.
+        return AccessController.doPrivileged((PrivilegedAction<Thread>) () -> new Thread(group, task, name, 0, false));
     }
 
     /**
@@ -447,50 +326,30 @@ public class EventBus {
      */
     private static ThreadGroup topLevelThreadGroup() {
         final Thread current = Thread.currentThread();
-        ThreadGroup group = current.getThreadGroup();
+        ThreadGroup ancestor = current.getThreadGroup();
+        ThreadGroup top = ancestor;
 
-        // Android has no virtual threads, and Thread.isVirtual() exists there only from API level 36: calling it on
-        // API 34-35 would fail class initialization (SHUTDOWN_PROBE is built through here).
-        if (!IOUtil.IS_PLATFORM_ANDROID && (current.isVirtual() || isVirtualThreadGroup(group))) {
-            // Every virtual thread reports the JDK's synthetic "VirtualThreads" group, a direct child of the system
-            // group, so the walk below would stop there and file platform workers and hook threads under it. A
-            // platform thread created by a virtual thread (e.g. a pool worker from Executors.defaultThreadFactory())
-            // joins that group too, so the group itself is tested as well.
-            final ThreadGroup nonVirtual = nonVirtualTopLevelGroup(group);
-
-            if (nonVirtual == null) {
-                return group;
+        try {
+            for (ThreadGroup parent = ancestor.getParent(); parent != null; parent = ancestor.getParent()) {
+                top = ancestor;
+                ancestor = parent;
             }
-
-            group = nonVirtual;
+        } catch (final SecurityException e) {
+            // getParent checks access to the parent. If the system group is guarded, we are already below it.
+            return ancestor;
         }
 
-        // g.getParent() checks access to g's parent, and the default security manager guards only the system group.
-        // So a denied g.getParent() means g sits directly below the system group: g is the top-level group. Testing
-        // a parent before stepping up to it matters, otherwise the walk would stop one level short of "main".
-        for (;;) {
-            final ThreadGroup parent;
-
-            try {
-                parent = group.getParent();
-            } catch (final SecurityException e) {
-                return group;
-            }
-
-            if (parent == null) {
-                return group; // the current thread is in the system group itself
-            }
-
-            try {
-                if (parent.getParent() == null) {
-                    return group; // parent is the system group
-                }
-            } catch (final SecurityException e) {
-                return parent;
-            }
-
-            group = parent;
+        // A platform thread can be below the synthetic virtual-thread group. A container can also
+        // put a ThreadGroup subclass directly below the system group, pinning its defining loader
+        // through the shared pool and hooks. Prefer a regular sibling in both cases.
+        // SHUTDOWN_PROBE calls this during class initialization. Android before API 36 lacks
+        // Thread.isVirtual(), and the virtual-thread builder is unavailable on Android.
+        if (!IOUtil.IS_PLATFORM_ANDROID && (current.isVirtual() || top.getClass() != ThreadGroup.class || isVirtualThreadGroup(top))) {
+            final ThreadGroup sibling = regularTopLevelGroup(top);
+            return sibling == null ? top : sibling;
         }
+
+        return top;
     }
 
     /**
@@ -507,15 +366,12 @@ public class EventBus {
     }
 
     /**
-     * Returns a top-level thread group other than {@code virtualGroup} (the group virtual threads report), preferring
-     * {@code "main"}, or {@code null} if none can be found or a security manager denies the lookup.
-     *
-     * @param virtualGroup the group of the current virtual thread
-     * @return a sibling of {@code virtualGroup} below the system group, or {@code null}
+     * Finds a plain platform thread group below the system group, preferring {@code "main"}.
+     * Returns {@code null} if none can be found or a security manager denies the lookup.
      */
-    private static ThreadGroup nonVirtualTopLevelGroup(final ThreadGroup virtualGroup) {
+    private static ThreadGroup regularTopLevelGroup(final ThreadGroup excluded) {
         try {
-            final ThreadGroup systemGroup = virtualGroup.getParent();
+            final ThreadGroup systemGroup = excluded.getParent();
 
             if (systemGroup == null) {
                 return null;
@@ -526,7 +382,7 @@ public class EventBus {
             ThreadGroup fallback = null;
 
             for (int i = 0; i < count; i++) {
-                if (children[i] != virtualGroup) {
+                if (children[i] != excluded && children[i].getClass() == ThreadGroup.class && !isVirtualThreadGroup(children[i])) {
                     if ("main".equals(children[i].getName())) {
                         return children[i];
                     }
@@ -591,8 +447,8 @@ public class EventBus {
      *
      * <p>Asynchronous ({@link ThreadMode#THREAD_POOL_EXECUTOR}) deliveries run on the shared default executor.
      * On a standard JVM its worker threads are daemon threads: they never keep the JVM alive, and deliveries
-     * still queued when the JVM exits may be abandoned. A shutdown hook, installed when the first default worker
-     * is created, gives them up to 120 seconds to drain; no hook is installed if that happens while the JVM is
+     * still queued when the JVM exits may be abandoned. A shutdown hook installed on the first submission
+     * to the default executor gives them up to 120 seconds to drain. No hook is installed if that happens while the JVM is
      * already shutting down or while a security manager denies {@code RuntimePermission("shutdownHooks")}. Calling
      * {@link System#exit(int)} from an asynchronous subscriber therefore delays exit by that full timeout, because
      * the hook waits for the very task that is blocked in {@code System.exit}. Once that hook has shut the executor
@@ -601,18 +457,18 @@ public class EventBus {
      * executor is {@code AsyncTask.THREAD_POOL_EXECUTOR}; {@code EventBus} neither configures its threads nor
      * installs a shutdown hook for it.</p>
      *
-     * <p>On a standard JVM each default worker is created by a posting thread (or by an exiting worker replacing
-     * itself), and keeps that thread's context class loader and inheritable thread-local values (on JDK 21-23 also
-     * its access-control context) for as long as the worker lives. A subscriber running on a worker therefore sees
-     * the context class loader of whichever thread created that worker, not necessarily the current poster's. A
-     * worker ends after 180 seconds without work, but one kept busy by other posts never does, so code that posts
-     * to the shared default executor can keep its class loader reachable indefinitely. When this library is shared
-     * by several applications (a container-level library, for example), give each application's bus its own
-     * executor through {@link #create(String, Executor)} and shut that executor down when the application stops.
-     * Conversely, a JVM shutdown hook keeps this library's own class loader reachable until exit once the default
-     * executor has created a worker or a caller-supplied executor service has been registered; an application
-     * that bundles this library and must be unloadable should deliver only synchronously or, better, use a copy
-     * of this library loaded by a shared class loader.</p>
+     * <p>On a standard JVM the shared workers start with the system context class loader and do not inherit
+     * the posting thread's {@link InheritableThreadLocal} values. The pool and its shutdown hook avoid
+     * application-defined thread groups when a regular top-level group is accessible. Workers are reused
+     * across buses and time out after 180 idle seconds. Callbacks should restore any thread state they
+     * change. With an active security manager on JDK 21-23, a worker retains its creator's access-control context. Applications
+     * requiring a particular thread context or lifecycle should supply their own executor through
+     * {@link #create(String, Executor)} and shut it down when the application stops.</p>
+     *
+     * <p>When installed, a JVM shutdown hook keeps this library's class loader reachable until exit.
+     * The bus attempts to install a hook on the first submission to the default executor and a separate
+     * hook when tracking a caller-supplied executor service. An application that bundles this library
+     * and must be unloadable should deliver only synchronously or use a shared class loader for the library.</p>
      *
      * <p><b>Usage Examples:</b></p>
      * <pre>{@code
@@ -641,7 +497,7 @@ public class EventBus {
      * @return a new {@code EventBus} instance
      */
     public static EventBus create() {
-        return new EventBus();
+        return create(Strings.uuidWithoutHyphens());
     }
 
     /**
@@ -659,7 +515,7 @@ public class EventBus {
      * @return a new {@code EventBus} instance with the given identifier
      */
     public static EventBus create(final String identifier) {
-        return new EventBus(identifier);
+        return new EventBus(identifier, DEFAULT_EXECUTOR);
     }
 
     /**
@@ -719,145 +575,93 @@ public class EventBus {
     }
 
     /**
-     * Returns the subscribers that have at least one handler with no effective event ID (neither from
-     * registration nor from its {@link Subscribe} annotation) that would receive an event whose runtime class
-     * is {@code eventType}. A handler matches when its parameter type is {@code eventType} or a supertype of it;
-     * a {@code strictEventType} handler matches only its exact parameter type. Handlers declared for a subtype
-     * of {@code eventType} do not match. A primitive {@code eventType} is treated as its wrapper class. A lambda or
-     * method reference typed as {@code Subscriber<E>} itself always has an event ID, so it is returned only by
-     * {@link #subscribers(String, Class)}. Each subscriber appears at most once, in unspecified order.
+     * Returns subscribers with at least one handler for the given type and no effective event ID.
+     * Equivalent to {@link #subscribers(String, Class) subscribers(null, eventType)}.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Object> subscribers = eventBus.subscribers(String.class);
-     * }</pre>
-     *
-     * @param eventType the event type to search for
-     * @return a snapshot list of subscribers registered for the specified event type
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
+     * @param eventType the proposed runtime type of an event
+     * @return a snapshot in unspecified order, with each subscriber instance included at most once
+     * @throws IllegalArgumentException if {@code eventType} is null
      */
     public List<Object> subscribers(final Class<?> eventType) throws IllegalArgumentException {
         return subscribers(null, eventType);
     }
 
     /**
-     * Returns the subscribers that have at least one handler whose effective event ID (the registration
-     * override, else the {@link Subscribe} annotation's) equals {@code eventId} and that would receive an event
-     * whose runtime class is {@code eventType}. Type matching follows {@link #subscribers(Class)}: a handler
-     * matches when its parameter type is {@code eventType} or a supertype of it (exactly {@code eventType} for a
-     * {@code strictEventType} handler), a primitive {@code eventType} is treated as its wrapper class, and a
-     * lambda or method reference typed as {@code Subscriber<E>} itself matches every type. Each subscriber
-     * appears at most once, in unspecified order.
+     * Returns subscribers whose handlers match the ID and accept the given type. A handler accepts
+     * its declared parameter type and, unless {@link Subscribe#strictEventType()} is set, its subtypes.
+     * Primitive types match their wrappers. A lambda targeting {@link Subscriber} directly accepts
+     * every type on its ID because the type argument is erased.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Object> subscribers = eventBus.subscribers("textEvents", String.class);
-     * }</pre>
+     * <p>This query ignores throttling, deduplication and executor availability. To check only whether
+     * a match exists, use {@link #hasSubscribers(String, Class)}.</p>
      *
-     * @param eventId the event ID to match, or {@code null} or empty for subscribers without an event ID
-     * @param eventType the event type to search for
-     * @return a snapshot list of subscribers registered for the specified event type and ID
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
+     * @param eventId the ID to match, or null or empty for handlers without an ID
+     * @param eventType the proposed runtime type of an event
+     * @return a snapshot in unspecified order, with each subscriber instance included at most once
+     * @throws IllegalArgumentException if {@code eventType} is null
      */
     public List<Object> subscribers(final String eventId, final Class<?> eventType) throws IllegalArgumentException {
         N.checkArgNotNull(eventType, cs.eventType);
 
         final Class<?> matchType = wrapIfPrimitive(eventType);
-        // Answer from the snapshot a post with this ID would use, instead of scanning every registration under the
-        // registry lock: the cost follows the handlers on this ID, and the answer never lists a subscriber that a post
-        // issued right after it would miss (register updates the two indexes in separate critical sections).
-        final Set<Object> eventSubs = Collections.newSetFromMap(new IdentityHashMap<>());
+        final List<Object> eventSubs = new ArrayList<>();
+        Object lastMatch = null;
 
-        for (final SubIdentifier sub : resolveSubscribers(Strings.isEmpty(eventId) ? null : eventId)) {
-            if (sub.acceptsType(matchType)) {
-                eventSubs.add(sub.instance);
+        for (final SubIdentifier sub : resolveSubscribers(normalizeEventId(eventId))) {
+            // A registration inserts all its handlers together into each LinkedHashSet. Replacement
+            // removes the whole group first, so matching an instance once suffices for its entire run.
+            if (sub.instance != lastMatch && sub.acceptsType(matchType)) {
+                lastMatch = sub.instance;
+                eventSubs.add(lastMatch);
             }
         }
 
-        return new ArrayList<>(eventSubs);
+        return eventSubs;
     }
 
     /**
-     * Returns all currently registered subscribers in this {@code EventBus}.
+     * Returns a snapshot of all registered subscriber instances in unspecified order.
+     * Distinct instances that compare equal are included separately.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Object> allSubscribers = eventBus.allSubscribers();
-     * }</pre>
-     *
-     * @return a snapshot list of all currently registered subscribers
+     * @return a list independent of subsequent registrations and removals
      */
     public List<Object> allSubscribers() {
-        synchronized (registeredSubMap) {
-            return new ArrayList<>(registeredSubMap.keySet());
+        synchronized (routes) {
+            return new ArrayList<>(registrations.keySet());
         }
     }
 
     /**
-     * Returns the number of subscribers currently registered with this {@code EventBus}.
+     * Counts distinct registered instances. A subscriber with several handlers counts once.
      *
-     * <p>Counts distinct subscriber instances (matching {@code allSubscribers().size()}), not the
-     * number of individual {@link Subscribe @Subscribe} handler methods they expose.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * if (eventBus.countOfSubscribers() == 0) {
-     *     // no subscribers registered
-     * }
-     * }</pre>
-     *
-     * @return the count of currently registered subscribers
+     * @return the number of registered subscribers
      * @see #allSubscribers()
-     * @see #hasSubscribers(Class)
      */
     public int countOfSubscribers() {
-        synchronized (registeredSubMap) {
-            return registeredSubMap.size();
+        synchronized (routes) {
+            return registrations.size();
         }
     }
 
     /**
-     * Checks whether any registered subscriber has a handler that accepts events of the given type, regardless of
-     * event ID.
+     * Checks whether a handler on any event ID accepts the given type. A matching handler may
+     * require a specific ID. Use {@link #hasSubscribers(String, Class) hasSubscribers(null, eventType)}
+     * to check a post without an ID. As with {@link #subscribers(Class)}, the result is a snapshot
+     * of routing eligibility and ignores delivery filters.
      *
-     * <p>A subscriber matches when one of its handlers' parameter type (that of a {@link Subscribe @Subscribe}
-     * method or of its {@link Subscriber#on(Object)} implementation) is compatible with {@code eventType}: for a normal subscriber the parameter type must be
-     * assignable from {@code eventType}; for a {@code strictEventType} subscriber the two types must
-     * be exactly equal. The event-ID filter is intentionally ignored by this query — it reports
-     * purely on event-type compatibility, so a {@code true} result does not guarantee delivery for a
-     * specific event ID. A primitive {@code eventType} is treated as its wrapper class, matching how
-     * primitive handler parameters are boxed. A lambda or method reference typed as {@code Subscriber<E>}
-     * itself has no reified event type; its handler parameter type is {@code Object}, so it matches every
-     * {@code eventType} (one whose target is a sub-interface that fixes {@code E} keeps that type).</p>
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * record OrderPlacedEvent(long orderId) {}
-     * // Skips building the event when no handler of any event ID accepts it. To test whether a post without an
-     * // event ID would reach anyone, use !eventBus.subscribers(OrderPlacedEvent.class).isEmpty() instead.
-     * if (eventBus.hasSubscribers(OrderPlacedEvent.class)) {
-     *     eventBus.post(new OrderPlacedEvent(42L));
-     * }
-     * }</pre>
-     *
-     * @param eventType the event class to test for (must not be {@code null})
-     * @return {@code true} if at least one registered subscriber accepts {@code eventType}
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
-     * @see #countOfSubscribers()
+     * @param eventType the proposed runtime type of an event, with primitives treated as their wrappers
+     * @return true if at least one handler accepts the type, regardless of ID
+     * @throws IllegalArgumentException if {@code eventType} is null
+     * @see #subscribers(String, Class)
      */
     public boolean hasSubscribers(final Class<?> eventType) throws IllegalArgumentException {
         N.checkArgNotNull(eventType, cs.eventType);
 
         final Class<?> matchType = wrapIfPrimitive(eventType);
 
-        // Scan the registry under one monitor. Do not answer from the delivery snapshots instead: the no-event-ID
-        // snapshot and the event-ID snapshots are separate, so reading one after the other can miss a handler
-        // registered without an ID after the first read and an event-ID handler unregistered before the second,
-        // returning false although a matching handler was registered throughout. Building those snapshots here
-        // would also copy every handler on each query interleaved with registration, where this scan stops at
-        // the first match.
-        synchronized (registeredSubMap) {
-            for (final List<SubIdentifier> subs : registeredSubMap.values()) {
+        // A single registry scan cannot miss a handoff between handlers on different IDs.
+        synchronized (routes) {
+            for (final SubIdentifier[] subs : registrations.values()) {
                 for (final SubIdentifier sub : subs) {
                     if (sub.acceptsType(matchType)) {
                         return true;
@@ -870,149 +674,139 @@ public class EventBus {
     }
 
     /**
-     * Registers a subscriber to receive events.
-     * The subscriber must either implement the {@link Subscriber} interface or have methods annotated with {@link Subscribe}.
-     * No registration-level thread mode override is applied, so each subscriber method is delivered events using the thread mode declared in its own {@link Subscribe} annotation (defaulting to {@link ThreadMode#DEFAULT}).
+     * Checks for a handler matching both the event ID and type. This is equivalent to
+     * {@code !subscribers(eventId, eventType).isEmpty()} and stops at the first match.
+     * The result is a snapshot and does not account for throttling or deduplication.
      *
-     * <p>This {@code Object} overload accepts a subscriber that exposes its event handling either through
-     * {@code public}, non-{@code static}, single-argument methods annotated with {@link Subscribe}, or by
-     * implementing {@link Subscriber} with a reified {@code on(...)} parameter type (a named or anonymous
-     * class, as in the example below). Any {@link Subscriber} whose event type resolves to {@code Object}
-     * and whose {@code on(...)} method carries no {@link Subscribe} annotation (a <b>bare lambda</b>, but
-     * equally a named {@code class X implements Subscriber<Object>} or an unbound generic
-     * {@code class Y<T> implements Subscriber<T>}) cannot be registered here: it has no event ID, so this
-     * method throws {@link IllegalStateException}. Register such instances through
-     * {@link #register(Subscriber, String)} or {@link #register(Subscriber, String, ThreadMode)}, which
-     * require an event ID, or annotate the {@code on(...)} method with {@link Subscribe} instead.
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * eventBus.register(new Subscriber<String>() {
-     *     @Override
-     *     public void on(String event) {
-     *         System.out.println("Received: " + event);
-     *     }
-     * });
+     * if (bus.hasSubscribers("orders", OrderPlaced.class)) {
+     *     bus.post("orders", new OrderPlaced(orderId));
+     * }
      * }</pre>
      *
-     * @param subscriber the subscriber to register
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code subscriber} is {@code null}, if inherited {@code @Subscribe} declarations of a handler method
-     *         conflict, or if no subscriber methods are found in the subscriber class.
-     * @throws RuntimeException if a {@code @Subscribe} method of the subscriber's class or a superclass is {@code static} (whatever its visibility),
-     *         or if a {@code public} instance {@code @Subscribe} method of the class or any supertype does not declare exactly one parameter, or ({@link java.lang.reflect.InaccessibleObjectException})
-     *         if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library
-     * @throws IllegalStateException if the subscriber is identified as a lambda subscriber (an event ID is required for lambda subscribers)
+     * @param eventId the ID to match, or null or empty for handlers without an ID
+     * @param eventType the proposed runtime type of an event, with primitives treated as their wrappers
+     * @return true if a handler on this ID accepts the type
+     * @throws IllegalArgumentException if {@code eventType} is null
+     * @see #hasSubscribers(Class)
+     * @see #subscribers(String, Class)
      */
-    public EventBus register(final Object subscriber) throws IllegalArgumentException, RuntimeException, IllegalStateException {
-        return register(subscriber, (ThreadMode) null);
+    public boolean hasSubscribers(final String eventId, final Class<?> eventType) throws IllegalArgumentException {
+        N.checkArgNotNull(eventType, cs.eventType);
+
+        final Class<?> matchType = wrapIfPrimitive(eventType);
+        for (final SubIdentifier sub : resolveSubscribers(normalizeEventId(eventId))) {
+            if (sub.acceptsType(matchType)) {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static String normalizeEventId(final String eventId) {
+        return Strings.isEmpty(eventId) ? null : eventId;
     }
 
     /**
-     * Registers a subscriber with an optional event ID override.
-     * When {@code eventId} is non-empty, every handler of the subscriber, including handlers whose {@link Subscribe}
-     * annotation declares a different event ID, receives only events posted with that ID. When {@code eventId} is
-     * {@code null} or empty, each handler keeps its annotation-level event ID, or no ID if none is declared, as with
-     * {@link #register(Object)}.
+     * Registers a {@link Subscriber} or an object with public, single-argument {@link Subscribe}
+     * instance methods. Each handler keeps its declared event ID and thread mode. Registration can
+     * invoke sticky handlers before this method returns.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.register(mySubscriber, "userEvents");
-     * // This subscriber will only receive events posted with "userEvents" ID
-     * }</pre>
+     * <p>An unannotated {@link Subscriber#on(Object)} whose event type resolves to {@code Object}
+     * requires a non-empty ID. This includes lambdas targeting {@code Subscriber<E>} directly,
+     * named implementations of {@code Subscriber<Object>} and unbounded generic implementations.
+     * Use {@link #register(Subscriber, String)} for these subscribers or annotate the handler.
+     * A lambda targeting a subinterface such as {@code interface TextListener extends Subscriber<String> {}}
+     * retains its event type and can register here.</p>
      *
      * @param subscriber the subscriber to register
-     * @param eventId the event ID override, or {@code null} or empty to keep each handler's annotation-level event ID;
-     *                must be non-empty for lambda-based subscribers
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code subscriber} is {@code null}, if inherited {@code @Subscribe} declarations of a handler method
-     *         conflict, or if no subscriber methods are found in the subscriber class.
-     * @throws RuntimeException if a {@code @Subscribe} method of the subscriber's class or a superclass is {@code static} (whatever its visibility),
-     *         or if a {@code public} instance {@code @Subscribe} method of the class or any supertype does not declare exactly one parameter, or ({@link java.lang.reflect.InaccessibleObjectException})
-     *         if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library
-     * @throws IllegalStateException if the subscriber is identified as a lambda subscriber and {@code eventId} is empty or {@code null}
+     * @return this bus
+     * @throws IllegalArgumentException if the subscriber is null, has no handlers, has an invalid
+     *         {@link Subscribe} declaration or inherits conflicting handler settings or event types
+     * @throws IllegalStateException if an unannotated {@link Subscriber#on(Object)} resolves to {@code Object},
+     *         requiring a non-empty event ID
+     * @throws RuntimeException if a handler cannot be made accessible
+     * @see #register(Object, String, ThreadMode)
      */
-    public EventBus register(final Object subscriber, final String eventId) throws IllegalArgumentException, RuntimeException, IllegalStateException {
+    public EventBus register(final Object subscriber) {
+        return register(subscriber, null, null);
+    }
+
+    /**
+     * Registers all handlers with an optional event ID override, preserving their thread modes.
+     * A non-empty ID replaces every handler's annotated ID.
+     *
+     * @param subscriber the subscriber to register
+     * @param eventId the override, or {@code null} or empty to keep each handler's ID
+     * @return this bus
+     * @throws IllegalArgumentException if the subscriber is null, has no handlers, has an invalid
+     *         {@link Subscribe} declaration or inherits conflicting handler settings or event types
+     * @throws IllegalStateException if an unannotated {@link Subscriber#on(Object)} resolves to {@code Object}
+     *         and the ID is null or empty
+     * @throws RuntimeException if a handler cannot be made accessible
+     * @see #register(Object, String, ThreadMode)
+     */
+    public EventBus register(final Object subscriber, final String eventId) {
         return register(subscriber, eventId, null);
     }
 
     /**
-     * Registers a subscriber with a specific thread mode.
-     * The thread mode determines on which thread the event will be delivered.
-     * Lambda-based subscribers cannot be registered with this method; use
-     * {@link #register(Subscriber, String, ThreadMode)} instead.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.register(mySubscriber, ThreadMode.THREAD_POOL_EXECUTOR);
-     * // Events will be delivered on a background thread
-     * }</pre>
+     * Registers all handlers with an optional thread mode override, preserving their event IDs.
+     * {@link ThreadMode#THREAD_POOL_EXECUTOR} submits deliveries to this bus's executor, which
+     * may run them inline. For subscribers that require an ID use {@link #register(Subscriber, String, ThreadMode)}.
      *
      * @param subscriber the subscriber to register
-     * @param threadMode the thread mode override for event delivery, or {@code null} to use the thread mode declared in each subscriber method's {@link Subscribe} annotation
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code subscriber} is {@code null}, if {@code threadMode} is not supported, if inherited {@code @Subscribe}
-     *         declarations of a handler method conflict, or if no subscriber methods are found in the subscriber class.
-     * @throws RuntimeException if a {@code @Subscribe} method of the subscriber's class or a superclass is {@code static} (whatever its visibility),
-     *         or if a {@code public} instance {@code @Subscribe} method of the class or any supertype does not declare exactly one parameter, or ({@link java.lang.reflect.InaccessibleObjectException})
-     *         if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library
-     * @throws IllegalStateException if the subscriber is identified as a lambda subscriber (an event ID is required for lambda subscribers)
+     * @param threadMode the override, or {@code null} to keep each handler's mode
+     * @return this bus
+     * @throws IllegalArgumentException if the subscriber is null, has no handlers, has an invalid
+     *         {@link Subscribe} declaration or inherits conflicting handler settings or event types,
+     *         or the thread mode is unsupported
+     * @throws IllegalStateException if an unannotated {@link Subscriber#on(Object)} resolves to {@code Object},
+     *         requiring a non-empty event ID
+     * @throws RuntimeException if a handler cannot be made accessible
+     * @see #register(Object, String, ThreadMode)
      */
-    public EventBus register(final Object subscriber, final ThreadMode threadMode) throws IllegalArgumentException, RuntimeException, IllegalStateException {
+    public EventBus register(final Object subscriber, final ThreadMode threadMode) {
         return register(subscriber, null, threadMode);
     }
 
     /**
-     * Registers a subscriber with both event ID and thread mode specifications.
-     * This is the most comprehensive registration method that allows full control over event filtering and delivery.
-     * If the subscriber has sticky event handling enabled, it will immediately receive any matching sticky events;
-     * delivery of those sticky events respects each handler's effective {@link ThreadMode} (the registration
-     * override if given, otherwise the annotation's), so a {@code THREAD_POOL_EXECUTOR} sticky delivery is handed
-     * to this bus's executor: with the default executor it runs on a background thread, but a caller-supplied
-     * direct executor (such as {@code Runnable::run}) runs it on the registering thread before {@code register}
-     * returns. A failure delivering a replayed event is logged; an {@link Error} thrown on the registering thread
-     * outside the handler (by the event's {@code equals()} while deduplicating, or by the executor) propagates after
-     * the subscriber has been registered, skipping the remaining replays. A sticky event removed while this call is
-     * replaying is skipped if its turn has not yet come, but one already being replayed is still delivered. Likewise,
-     * the replay stops once the subscriber is unregistered or registered again (the new registration replays for
-     * itself), even when its own handler does so.
+     * Registers an object by identity. A non-empty ID and a non-null thread mode override the
+     * corresponding {@link Subscribe} settings on every handler. Sticky replay, strict type matching,
+     * throttling and deduplication are configured through the annotation.
      *
-     * <p>Subscriber identity is tracked by reference (an {@link IdentityHashMap}). Re-registering the
-     * <em>same</em> subscriber instance <em>replaces</em> its previous registration rather than adding a second
-     * one: the old handlers are removed and the new {@code eventId}/{@code threadMode} take effect. The
-     * replacement starts with fresh interval-throttling and deduplication history, and its sticky handlers
-     * replay every matching retained sticky event again, exactly as on a first registration. Deliveries already
-     * selected or queued for the old registration may still run.
+     * <p>Registering the same instance again replaces its handlers, resets their filter history
+     * and starts a new sticky replay. Deliveries already selected or queued may still run.
+     * The bus retains the subscriber until {@link #unregister(Object)} removes it.</p>
      *
-     * <p><b>Registration overrides cover only {@code eventId} and {@code threadMode}.</b> The four
-     * advanced delivery knobs &mdash; {@code sticky}, {@code strictEventType}, {@code intervalMillis}
-     * (throttling) and {@code deduplicate} &mdash; are <b>annotation-only</b>: they can be configured
-     * solely through a {@link Subscribe @Subscribe}-annotated method and there is intentionally no
-     * registration-time override for them. Consequently a {@link Subscriber} registration whose
-     * {@code on(...)} method carries no {@code @Subscribe} annotation (for example a plain lambda or method
-     * reference) can never be sticky, strict, throttled, or deduplicated; to use any of those features,
-     * register an object whose method is annotated with {@code @Subscribe} (a {@code Subscriber}
-     * implementation may annotate its own {@code on(...)} method).
+     * <p>Each sticky handler considers matching retained events in unspecified order, using its
+     * effective thread mode and filters. Synchronous replay runs on the registering thread.
+     * A custom executor may also run submitted tasks inline. Removing an event or moving it to
+     * another ID before its turn skips that replay even if the same object is posted again.
+     * Unregistering or replacing the subscriber stops the rest of that registration's replay.
+     * Callbacks already selected for dispatch, including queued tasks, can still run.</p>
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>Failures follow {@link #post(String, Object)}. An {@link Error} from the executor or
+     * a deduplication comparison can interrupt replay after the subscriber has been registered.</p>
+     *
      * <pre>{@code
      * eventBus.register(mySubscriber, "userEvents", ThreadMode.THREAD_POOL_EXECUTOR);
      * }</pre>
      *
      * @param subscriber the subscriber to register
-     * @param eventId the event ID override; must be non-empty for lambda-based subscribers; {@code null} or empty
-     *                preserves each handler's annotation-level event ID (or no ID if none is declared)
-     * @param threadMode the thread mode override for event delivery, or {@code null} to use the thread mode declared in each subscriber method's {@link Subscribe} annotation
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code subscriber} is {@code null}, if {@code threadMode} is not supported, if inherited {@code @Subscribe}
-     *         declarations of a handler method conflict, or if no subscriber methods are found in the subscriber class.
-     * @throws RuntimeException if a {@code @Subscribe} method of the subscriber's class or a superclass is {@code static} (whatever its visibility),
-     *         or if a {@code public} instance {@code @Subscribe} method of the class or any supertype does not declare exactly one parameter, or ({@link java.lang.reflect.InaccessibleObjectException})
-     *         if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library
-     * @throws IllegalStateException if the subscriber is identified as a lambda subscriber and {@code eventId} is empty or {@code null}
+     * @param eventId the override, or {@code null} or empty to keep each handler's ID
+     * @param threadMode the override, or {@code null} to keep each handler's mode
+     * @return this bus
+     * @throws IllegalArgumentException if the subscriber is null, has no handlers, has an invalid
+     *         {@link Subscribe} declaration or inherits conflicting handler settings or event types,
+     *         or the thread mode is unsupported
+     * @throws IllegalStateException if an unannotated {@link Subscriber#on(Object)} resolves to {@code Object}
+     *         and the ID is null or empty
+     * @throws RuntimeException if a handler cannot be made accessible
+     * @see #register(Object)
      */
-    public EventBus register(final Object subscriber, final String eventId, final ThreadMode threadMode)
-            throws IllegalArgumentException, RuntimeException, IllegalStateException {
+    public EventBus register(final Object subscriber, final String eventId, final ThreadMode threadMode) {
         N.checkArgNotNull(subscriber, cs.subscriber);
 
         if (!isSupportedThreadMode(threadMode)) {
@@ -1024,361 +818,409 @@ public class EventBus {
         }
 
         final Class<?> subscriberClass = subscriber.getClass();
-        final List<SubIdentifier> subIdentifiers = getClassSubList(subscriberClass);
+        final List<SubIdentifier> subIdentifiers = classMetaSubMap.get(subscriberClass);
 
-        if (N.isEmpty(subIdentifiers)) {
+        if (subIdentifiers.isEmpty()) {
             throw new IllegalArgumentException("No subscriber method found in class: " + ClassUtil.getCanonicalClassName(subscriberClass));
         }
 
-        final List<SubIdentifier> eventSubList = new ArrayList<>(subIdentifiers.size());
-
-        for (final SubIdentifier sub : subIdentifiers) {
-            if (sub.isPossibleLambdaSubscriber && Strings.isEmpty(eventId)) {
-                throw new IllegalStateException("Lambda subscribers must be registered with an event ID");
-            }
-
-            eventSubList.add(new SubIdentifier(sub, subscriber, eventId, threadMode));
-        }
-
-        List<SubIdentifier> oldSubEvents = null;
-        Map<Object, String> stickySnapshot = null;
+        final SubIdentifier[] registration = new SubIdentifier[subIdentifiers.size()];
         boolean hasStickySub = false;
 
-        // Make the subscriber visible (registeredSubMap / registeredEventIdSubMap) AND snapshot the sticky
-        // events to replay, atomically under stickyDeliveryLock — but do NOT dispatch while holding it.
-        // This is what guarantees a sticky event reaches this subscriber exactly once relative to a
-        // concurrent postSticky(...) (see the stickyDeliveryLock field doc).
-        synchronized (stickyDeliveryLock) {
-            synchronized (registeredSubMap) {
-                oldSubEvents = registeredSubMap.put(subscriber, eventSubList);
-
-                // Remove before adding: the old and new handlers of a re-registered instance are equal, and a set
-                // keeps the element already present, so adding first would keep the old one and then remove it.
-                boolean noEventIdSubsChanged = removeNoEventIdSubs(oldSubEvents);
-
-                for (final SubIdentifier sub : eventSubList) {
-                    if (sub.eventId == null) {
-                        noEventIdSubSet.add(sub);
-                        noEventIdSubsChanged = true;
-                    }
-                }
-
-                if (noEventIdSubsChanged) {
-                    noEventIdSubs = null;
-                }
+        for (int i = 0; i < registration.length; i++) {
+            final SubIdentifier sub = subIdentifiers.get(i);
+            if (sub.isSubscriberContract && sub.parameterType == Object.class && Strings.isEmpty(eventId)) {
+                throw new IllegalStateException("An unannotated Subscriber.on resolving to Object requires a non-empty event ID");
             }
 
-            // Replace the old handlers in one critical section, and keep an event ID whose set the removal empties
-            // until the new handlers are added. Otherwise a concurrent post to that ID - including the lock-free
-            // containsKey miss in resolveSubscribers - could fall between the two updates and reach neither the
-            // old nor the new registration of a subscriber that was registered throughout.
-            synchronized (registeredEventIdSubMap) {
-                if (oldSubEvents != null) {
-                    removeFromEventIdSubMap(oldSubEvents, false);
-                }
-
-                for (final SubIdentifier sub : eventSubList) {
-                    if (sub.eventId != null) {
-                        registeredEventIdSubMap.computeIfAbsent(sub.eventId, k -> new LinkedHashSet<>()).add(sub);
-                        listOfEventIdSubMap.remove(sub.eventId);
-                    }
-                }
-
-                if (oldSubEvents != null) {
-                    removeEmptyEventIds(oldSubEvents);
-                }
-            }
-
-            for (final SubIdentifier sub : eventSubList) {
-                if (sub.sticky) {
-                    hasStickySub = true;
-                    break;
-                }
-            }
-
-            if (hasStickySub) {
-                stickySnapshot = mapOfStickyEvent;
-
-                if (stickySnapshot == null) {
-                    synchronized (stickyEventMap) {
-                        stickySnapshot = new IdentityHashMap<>(stickyEventMap);
-                        mapOfStickyEvent = stickySnapshot;
-                    }
-                }
-            }
+            registration[i] = new SubIdentifier(sub, subscriber, eventId, threadMode);
+            hasStickySub |= sub.sticky;
         }
 
-        // Replay matching sticky events to the newly-registered sticky subscribers OUTSIDE the lock
-        // (dispatch may run subscriber code synchronously on this thread).
-        if (hasStickySub) {
-            for (final SubIdentifier sub : eventSubList) {
-                if (sub.sticky) {
-                    for (final Map.Entry<Object, String> entry : stickySnapshot.entrySet()) {
-                        if (sub.isMyEvent(entry.getValue(), entry.getKey().getClass()) && isStillRetained(stickySnapshot, entry.getKey(), entry.getValue())) {
-                            if (!isStillRegistered(subscriber, eventSubList)) {
-                                // Unregistered or registered again - possibly by the handler just replayed to - so the
-                                // rest of this replay belongs to no registration (a replacement replays for itself).
-                                return this;
-                            }
+        final StickyEvent[] replay;
+        synchronized (routes) {
+            final SubIdentifier[] previous = registrations.put(subscriber, registration);
+            replaceHandlers(previous, registration);
+            replay = hasStickySub && !stickyEventMap.isEmpty() ? retainedEvents() : null;
+        }
 
-                            try {
-                                dispatch(sub, entry.getKey());
-                            } catch (final Exception e) {
-                                logger.error("Failed to post sticky event: " + diagnosticString(entry.getKey()) + " with eventId: "
-                                        + N.toString(entry.getValue()) + " to subscriber: " + diagnosticString(sub), e); //NOSONAR
-                            }
-                        }
-                    }
-                }
-            }
+        if (replay != null) {
+            replayStickyEvents(registration, replay);
         }
 
         return this;
     }
 
-    /**
-     * Returns whether {@code registration} is still {@code subscriber}'s current registration. Every registration
-     * stores a new list, so once this returns {@code false} it never returns {@code true} again.
-     *
-     * @param subscriber the subscriber being replayed to
-     * @param registration the handler list its {@code register} call stored
-     * @return {@code true} if the subscriber has been neither unregistered nor registered again since
-     */
-    private boolean isStillRegistered(final Object subscriber, final List<SubIdentifier> registration) {
-        synchronized (registeredSubMap) {
-            return registeredSubMap.get(subscriber) == registration;
-        }
-    }
-
-    /**
-     * Returns whether a sticky event taken from {@code snapshot} is still retained under the same event ID. The replay
-     * runs outside every lock, so the snapshot can go stale while earlier replays run subscriber code: replaying a
-     * sticky event that was meanwhile removed (and typically replaced by a newer one, already delivered live by
-     * {@code postSticky}) would hand the subscriber the stale event last. This narrows, but cannot close, that window.
-     *
-     * @param snapshot the sticky snapshot being replayed
-     * @param event a retained event from {@code snapshot}
-     * @param eventId the event ID {@code event} was retained under in {@code snapshot}
-     * @return {@code true} if {@code event} is still retained under {@code eventId}
-     */
-    private boolean isStillRetained(final Map<Object, String> snapshot, final Object event, final String eventId) {
-        // Every sticky mutation clears mapOfStickyEvent and a rebuild creates a new map, so while the cache still
-        // holds this very snapshot nothing has changed and the lock can be skipped.
-        if (mapOfStickyEvent == snapshot) {
-            return true;
+    /** Called under the routes monitor. */
+    private StickyEvent[] retainedEvents() {
+        if (stickySnapshot == null) {
+            stickySnapshot = stickyEventMap.values().toArray(StickyEvent[]::new);
         }
 
-        synchronized (stickyEventMap) {
-            final String retainedEventId = stickyEventMap.get(event);
-
-            return N.equals(retainedEventId, eventId) && (retainedEventId != null || stickyEventMap.containsKey(event));
-        }
+        return stickySnapshot;
     }
 
-    /**
-     * Returns the cached list of prototype {@link SubIdentifier}s for the given subscriber class,
-     * building it on first use. The class and all of its supertypes (superclasses and interfaces) are
-     * scanned for {@code public}, non-{@code static}, single-argument methods annotated with
-     * {@link Subscribe}; if the class also implements {@link Subscriber}, its {@code on(...)} method is
-     * added unless an annotated method overrides it (an annotated {@code on(Object)}, or an annotated {@code on(..)}
-     * to which {@code on(Object)} is bridged). The result is shared across all {@code EventBus} instances and is never
-     * {@code null}, but may be empty.
-     *
-     * @param subscriberClass the subscriber class to introspect
-     * @return the prototype subscriber-method descriptors for {@code subscriberClass}, possibly empty
-     * @throws RuntimeException if a {@code @Subscribe} method declared by the class or a superclass is {@code static},
-     *         or if a {@code public} instance one declared by the class or any supertype does not declare exactly one parameter, or if a selected handler method
-     *         cannot be made accessible
-     * @throws IllegalArgumentException if equally specific inherited {@code @Subscribe} declarations of a handler method conflict
-     */
-    private List<SubIdentifier> getClassSubList(final Class<?> subscriberClass) throws RuntimeException, IllegalArgumentException {
-        return classMetaSubMap.get(subscriberClass);
-    }
+    private void replayStickyEvents(final SubIdentifier[] registration, final StickyEvent[] snapshot) {
+        for (final SubIdentifier sub : registration) {
+            if (!sub.sticky) {
+                continue;
+            }
 
-    private static List<SubIdentifier> discoverSubscriberMethods(final Class<?> subscriberClass) {
-        final Map<String, List<Candidate>> annotatedMethods = new LinkedHashMap<>();
-        // The JVM overrides by name and erased parameter types. Below a raw supertype reference an override keeps
-        // the erased parameter type (handle(Object)) while the overridden declaration still resolves its type
-        // argument (handle(T) with T = String), so their resolved signatures differ although both name one virtual
-        // method - which was then registered, and invoked, twice. Every declaration is therefore filed under the
-        // group that first claimed its erased signature. Each class is scanned before its own supertypes, but a
-        // superinterface reachable through an earlier path (the superclass, or an interface declared first) can be
-        // scanned before a subinterface that overrides it; isBridged(..) below is checked in both directions for that.
-        final Map<String, String> groupByErasedSignature = new HashMap<>();
-        final Map<Class<?>, Map<TypeVariable<?>, Class<?>>> typeBindings = new LinkedHashMap<>();
-        collectTypeBindings(subscriberClass, Collections.emptyMap(), typeBindings);
+            for (final StickyEvent retained : snapshot) {
+                if (!sub.isMyEvent(retained.eventId, retained.event.getClass())) {
+                    continue;
+                }
 
-        for (final Class<?> supertype : typeBindings.keySet()) {
-            for (final Method method : supertype.getDeclaredMethods()) {
-                if (method.isAnnotationPresent(Subscribe.class) && !method.isSynthetic()) {
-                    if (Modifier.isStatic(method.getModifiers())) {
-                        if (supertype.isInterface()) {
-                            // Static interface methods are not inherited (JLS 8.4.8), so an annotated one in a
-                            // superinterface is not a member of the subscriber class; it must not fail its registration.
-                            continue;
-                        }
-
-                        throw new RuntimeException(
-                                "Subscriber method must not be static: " + method + " in class: " + ClassUtil.getCanonicalClassName(supertype));
+                synchronized (routes) {
+                    if (registrations.get(sub.instance) != registration) {
+                        return; // A replacement registration performs its own replay.
                     }
-
-                    if (!Modifier.isPublic(method.getModifiers())) {
+                    // Removing and reposting can restore the same event and ID during a callback.
+                    // Only the original retention is eligible for this pending replay.
+                    if (stickySnapshot != snapshot && stickyEventMap.get(retained.event) != retained) {
                         continue;
                     }
+                }
 
-                    final Class<?>[] parameterTypes = method.getParameterTypes();
-
-                    if (parameterTypes.length != 1) {
-                        throw new RuntimeException(
-                                method.getName() + " has " + parameterTypes.length + " parameters. Subscriber method must have exactly 1 parameter.");
-                    }
-
-                    // Match on the specialized event type, while reflection still invokes
-                    // the original declaration. This unifies generic overrides without
-                    // registering compiler bridges as additional handlers.
-                    final Class<?> eventType = eventType(method.getGenericParameterTypes()[0], typeBindings.get(supertype));
-                    final String erasedSignature = method.getName() + "#" + parameterTypes[0].getName();
-                    String methodSignature = groupByErasedSignature.get(erasedSignature);
-
-                    if (methodSignature == null) {
-                        methodSignature = method.getName() + "#" + eventType.getName();
-                        final List<Candidate> sameResolvedSignature = annotatedMethods.get(methodSignature);
-
-                        // An existing group with this resolved signature has a different erased signature (an equal one
-                        // would have been found above). It names the same virtual method only if the subscriber class
-                        // bridges the two. Below a raw supertype there is no bridge (JLS 4.8 erases its supertypes), so
-                        // e.g. handle(Number) in a raw subclass merely overloads an inherited handle(T) resolved to
-                        // Number; merging them dropped the inherited handler.
-                        // The bridge sits on the less specific erasure, whichever of the two was scanned first. When a
-                        // superinterface J<T>.handle(T) was scanned before its overriding subinterface
-                        // I.handle(String), the bridge is on the existing group's handle(Object); checking only the
-                        // current erasure split one virtual method into two groups and invoked it twice per event.
-                        if (sameResolvedSignature != null && !isBridged(subscriberClass, method.getName(), parameterTypes[0])
-                                && !isBridged(subscriberClass, method.getName(), sameResolvedSignature.get(0).method().getParameterTypes()[0])) {
-                            methodSignature = "erased:" + erasedSignature;
-                        }
-
-                        groupByErasedSignature.put(erasedSignature, methodSignature);
-                    }
-
-                    annotatedMethods.computeIfAbsent(methodSignature, key -> new ArrayList<>()).add(new Candidate(method, eventType));
+                try {
+                    dispatch(sub, retained.event);
+                } catch (final Exception e) {
+                    logger.error("Failed to post sticky event: " + diagnosticString(retained.event) + " with eventId: " + retained.eventId + " to subscriber: "
+                            + diagnosticString(sub), e);
                 }
             }
         }
+    }
 
-        // Only the selected declaration of each group becomes a SubIdentifier: building one makes its method
-        // accessible, which must not be attempted (or fail) for overridden declarations that are never invoked.
-        final Map<String, SubIdentifier> subscriberMethodMap = new LinkedHashMap<>();
-        for (final Map.Entry<String, List<Candidate>> entry : annotatedMethods.entrySet()) {
-            final Candidate selected = mostSpecificSubscriber(entry.getValue());
-            subscriberMethodMap.put(entry.getKey(), new SubIdentifier(selected.method, selected.eventType));
+    /**
+     * Discovers the handler prototypes shared by all buses for this subscriber class. Grouping uses
+     * the method that receives a virtual call, while event matching uses the selected declaration's
+     * generic parameter resolved in the concrete subscriber's context.
+     *
+     * @param subscriberClass the subscriber class to inspect
+     * @return an immutable list of handler prototypes, possibly empty
+     * @throws IllegalArgumentException if a handler is invalid or equally specific inherited declarations conflict
+     * @throws RuntimeException if a handler cannot be made accessible
+     */
+    private static List<SubIdentifier> discoverSubscriberMethods(final Class<?> subscriberClass) {
+        final Map<HandlerSignature, List<Candidate>> annotatedMethods = new LinkedHashMap<>();
+        final Map<Class<?>, Map<TypeVariable<?>, Type>> eventBindings = typeBindings(subscriberClass, false);
+        // Dynamic proxies, lambdas/method references, and MethodHandleProxies adapters implement
+        // interfaces via generated stubs that lack generic signatures and may omit ACC_BRIDGE
+        // (for example, LambdaMetafactory.altMetafactory bridges on JDK 21 or MethodHandleProxies
+        // hidden wrappers on JDK 22+). Resolve signatures from the interface contracts instead.
+        final InterfaceSignatures interfaceSignatures = usesInterfaceSignatures(subscriberClass) ? new InterfaceSignatures(subscriberClass) : null;
+        boolean hasAnnotatedOn = false;
+
+        for (final var entry : eventBindings.entrySet()) {
+            final Class<?> supertype = entry.getKey();
+            for (final Method method : supertype.getDeclaredMethods()) {
+                if (method.isSynthetic() || !method.isAnnotationPresent(Subscribe.class)) {
+                    continue;
+                }
+
+                if (Modifier.isStatic(method.getModifiers())) {
+                    if (supertype.isInterface()) {
+                        continue; // Static interface methods are never inherited.
+                    }
+
+                    throw new IllegalArgumentException("Subscriber method must not be static: " + method);
+                }
+
+                if (!Modifier.isPublic(method.getModifiers())) {
+                    continue;
+                }
+
+                if (method.getParameterCount() != 1) {
+                    throw new IllegalArgumentException(method + " has " + method.getParameterCount() + " parameters. Subscriber methods require exactly one.");
+                }
+
+                final Class<?> erasedType = method.getParameterTypes()[0];
+                final Class<?> eventType = resolvedParameter(method, erasedType, entry.getValue());
+                final HandlerSignature signature = handlerSignature(subscriberClass, method, interfaceSignatures);
+                annotatedMethods.computeIfAbsent(signature, key -> new ArrayList<>(1)).add(new Candidate(method, eventType));
+                hasAnnotatedOn |= method.getName().equals("on");
+            }
         }
 
-        // An annotated on(..) whose erased signature is on(Object) already is the Subscriber contract method.
-        if (Subscriber.class.isAssignableFrom(subscriberClass) && !groupByErasedSignature.containsKey("on#" + Object.class.getName())) {
+        // Making a method accessible can fail in a named module. Only attempt it for selected declarations.
+        final List<SubIdentifier> handlers = new ArrayList<>(annotatedMethods.size() + 1);
+        for (final List<Candidate> candidates : annotatedMethods.values()) {
+            final Candidate selected = mostSpecificSubscriber(candidates, interfaceSignatures != null);
+            handlers.add(new SubIdentifier(selected.method, selected.eventType));
+        }
+
+        // Invoke the interface contract unless its implementation already has subscription metadata.
+        if (Subscriber.class.isAssignableFrom(subscriberClass)) {
             try {
-                // Invoke the interface contract, never an arbitrary overload named on.
                 final Method method = Subscriber.class.getMethod("on", Object.class);
-                final Class<?> eventType = eventType(method.getGenericParameterTypes()[0], typeBindings.get(Subscriber.class));
-                final String signature = "on#" + eventType.getName();
-                // An annotated on(..) with the contract's resolved type replaces the contract only if it overrides it,
-                // i.e. if on(Object) is bridged to it; below a raw supertype it merely overloads the contract, as for
-                // annotated groups above. An annotated on(Object) skipped this branch, so the erased key is free.
-                final String key = subscriberMethodMap.containsKey(signature) && !isBridged(subscriberClass, "on", Object.class)
-                        ? "erased:on#" + Object.class.getName()
-                        : signature;
-                subscriberMethodMap.computeIfAbsent(key, k -> new SubIdentifier(method, eventType));
+                if (!hasAnnotatedOn || !annotatedMethods.containsKey(handlerSignature(subscriberClass, method, interfaceSignatures))) {
+                    final Class<?> eventType = resolvedParameter(method, Object.class, eventBindings.get(Subscriber.class));
+                    handlers.add(new SubIdentifier(method, eventType));
+                }
             } catch (final NoSuchMethodException e) {
                 throw new AssertionError(e);
             }
         }
 
-        // Unmodifiable: this list is cached per class and shared by every bus and thread.
-        return List.copyOf(subscriberMethodMap.values());
+        return List.copyOf(handlers);
     }
 
-    /**
-     * Returns whether calls to the public method {@code name(erasedParameterType)} of {@code subscriberClass} are
-     * redirected by a compiler-generated bridge to a declaration with a different erased parameter type, ignoring
-     * the visibility bridges javac adds for public methods inherited from a non-public class.
-     *
-     * @param subscriberClass the class whose public members are searched
-     * @param name the method name
-     * @param erasedParameterType the erased type of the method's single parameter
-     * @return {@code true} if the resolved public method is such a bridge; {@code false} if it is not or does not exist
-     */
-    private static boolean isBridged(final Class<?> subscriberClass, final String name, final Class<?> erasedParameterType) {
-        final Method method;
+    private static boolean usesInterfaceSignatures(final Class<?> subscriberClass) {
+        if (Proxy.isProxyClass(subscriberClass)) {
+            return true;
+        }
+        if (!subscriberClass.isSynthetic() || subscriberClass.getSuperclass() != Object.class || subscriberClass.getInterfaces().length == 0) {
+            return false;
+        }
+        for (final Method method : subscriberClass.getDeclaredMethods()) {
+            if (!method.isSynthetic() && method.isAnnotationPresent(Subscribe.class)) {
+                return false;
+            }
+        }
+        return true;
+    }
 
+    private record HandlerSignature(String name, Type parameterType) {
+        static HandlerSignature erased(final Method method) {
+            return new HandlerSignature(method.getName(), method.getParameterTypes()[0]);
+        }
+    }
+
+    private static HandlerSignature handlerSignature(final Class<?> subscriberClass, final Method declaration, final InterfaceSignatures interfaceSignatures) {
+        if (interfaceSignatures != null) {
+            return interfaceSignatures.representative(HandlerSignature.erased(declaration));
+        }
+        if (declaration.getDeclaringClass() == subscriberClass) {
+            return HandlerSignature.erased(declaration);
+        }
+
+        final Method method = inheritedMethod(subscriberClass, declaration);
+        return HandlerSignature.erased(method.isBridge() ? bridgeTarget(method) : method);
+    }
+
+    private static Method inheritedMethod(final Class<?> type, final Method declaration) {
         try {
-            method = subscriberClass.getMethod(name, erasedParameterType);
+            return type.getMethod(declaration.getName(), declaration.getParameterTypes());
         } catch (final NoSuchMethodException e) {
-            return false;
+            // Every caller supplies a public method declared by the class or one of its supertypes.
+            throw new AssertionError(e);
         }
-
-        if (!method.isBridge()) {
-            return false;
-        }
-
-        // A public class re-declares each public method it inherits from a non-public superclass as a bridge with the
-        // same descriptor that calls that very method, so such a bridge merges nothing. Reflection cannot tell what a
-        // bridge calls, but an override bridge needs an inherited declaration with its descriptor that the bridge's
-        // class can override, which no member inherited through a raw supertype is: those are erased (JLS 4.8). So a
-        // bridge beside a same-named overload in a class below a raw supertype (RawChild extends raw Mid<U extends
-        // Number> extends non-public Base<T>, with handle(Number) in RawChild) is only a visibility bridge.
-        if (!inheritsWithoutRawSupertype(method.getDeclaringClass(), name, erasedParameterType)) {
-            return false;
-        }
-
-        // Only a bridge whose class has a same-named member with another parameter type can redirect the call to a
-        // different declaration.
-        for (final Method member : method.getDeclaringClass().getMethods()) {
-            if (member.getName().equals(name) && member.getParameterCount() == 1 && !member.isBridge() && !Modifier.isStatic(member.getModifiers())
-                    && member.getParameterTypes()[0] != erasedParameterType) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
-    /**
-     * Returns whether a proper supertype of {@code type}, reached without passing through a raw type reference,
-     * declares a non-bridge instance method {@code name(parameterType)}. Members inherited through a raw reference
-     * are erased (JLS 4.8), so a method of {@code type} with another parameter type cannot override them.
-     *
-     * @param type the class whose supertypes are searched
-     * @param name the method name
-     * @param parameterType the erased type of the method's single parameter
-     * @return {@code true} if such a declaration is inherited along a path without a raw reference
-     */
-    private static boolean inheritsWithoutRawSupertype(final Class<?> type, final String name, final Class<?> parameterType) {
-        final List<java.lang.reflect.Type> supertypes = new ArrayList<>(List.of(type.getGenericInterfaces()));
+    /** Resolves interface-adapter callbacks once per subscriber class, independently of interface order. */
+    private static final class InterfaceSignatures {
+        private final Class<?>[] contracts;
+        private final Map<Class<?>, Map<TypeVariable<?>, Type>> bindings;
+        private final Set<HandlerSignature> rawDeclarations = new HashSet<>();
+        private final Map<HandlerSignature, HandlerSignature> aliases = new HashMap<>();
 
-        if (type.getGenericSuperclass() != null) {
-            supertypes.add(type.getGenericSuperclass());
-        }
-
-        for (final java.lang.reflect.Type supertype : supertypes) {
-            if (supertype instanceof Class<?> reference && reference.getTypeParameters().length > 0) {
-                continue; // a raw reference: everything above it is erased
-            }
-
-            final Class<?> supertypeClass = eventType(supertype, Collections.emptyMap());
-
-            for (final Method declared : supertypeClass.getDeclaredMethods()) {
-                if (declared.getName().equals(name) && declared.getParameterCount() == 1 && declared.getParameterTypes()[0] == parameterType
-                        && !declared.isBridge() && !Modifier.isStatic(declared.getModifiers())) {
-                    return true;
+        InterfaceSignatures(final Class<?> adapter) {
+            contracts = adapter.getInterfaces();
+            bindings = typeBindings(adapter, true);
+            final List<Method> callbacks = new ArrayList<>();
+            // A sibling interface can supply the raw subsignature (JLS 8.4.2), even without a bridge.
+            // Index actual declarations before resolving any annotated callbacks or implicit Subscriber.on.
+            for (final Class<?> contract : bindings.keySet()) {
+                if (!contract.isInterface()) {
+                    continue;
+                }
+                for (final Method method : contract.getDeclaredMethods()) {
+                    if (method.isSynthetic() || method.getParameterCount() != 1 || !Modifier.isPublic(method.getModifiers())
+                            || Modifier.isStatic(method.getModifiers())) {
+                        continue;
+                    }
+                    if (contract == Subscriber.class || method.isAnnotationPresent(Subscribe.class)) {
+                        callbacks.add(method);
+                    }
+                    try {
+                        // The raw type may also be supplied by a contract such as Subscriber<List>.
+                        if (signatureType(method.getGenericParameterTypes()[0], bindings.get(contract)) instanceof Class<?> parameter) {
+                            rawDeclarations.add(new HandlerSignature(method.getName(), parameter));
+                        }
+                    } catch (final TypeNotPresentException ignored) {
+                        // Missing optional type information cannot establish a raw declaration.
+                    }
                 }
             }
 
-            if (inheritsWithoutRawSupertype(supertypeClass, name, parameterType)) {
-                return true;
+            // Declarations with the same erased parameters invoke one adapter stub, regardless of
+            // generic arguments. Different stubs can still implement the same specialized callback.
+            // Join them before picking annotations so the result is independent of interface order.
+            final Map<HandlerSignature, HandlerSignature> stubBySignature = new HashMap<>();
+            for (final Method callback : callbacks) {
+                final HandlerSignature stub = HandlerSignature.erased(callback);
+                final HandlerSignature signature = new HandlerSignature(callback.getName(), parameter(callback, stub));
+                final HandlerSignature previous = stubBySignature.putIfAbsent(signature, stub);
+                if (previous != null) {
+                    join(previous, stub);
+                }
             }
         }
 
-        return false;
+        private void join(final HandlerSignature left, final HandlerSignature right) {
+            final HandlerSignature first = representative(left);
+            final HandlerSignature second = representative(right);
+            if (!first.equals(second)) {
+                aliases.put(second, first);
+            }
+        }
+
+        HandlerSignature representative(HandlerSignature stub) {
+            HandlerSignature parent;
+            while ((parent = aliases.get(stub)) != null) {
+                stub = parent;
+            }
+            return stub;
+        }
+
+        private Type parameter(final Method declaration, final HandlerSignature stub) {
+            // Only subinterfaces of this declaration can override it. Unrelated interfaces may
+            // expose the same erased proxy stub with completely different type arguments.
+            final Class<?> declaring = declaration.getDeclaringClass();
+            Type override = null;
+            for (final Class<?> contract : contracts) {
+                if (contract == declaring || !declaring.isAssignableFrom(contract)) {
+                    continue;
+                }
+                final Method inherited = inheritedMethod(contract, declaration);
+                if (inherited.equals(declaration) || !declaring.isAssignableFrom(inherited.getDeclaringClass())) {
+                    continue;
+                }
+                // An unannotated override contributes no metadata, but its bridge still connects
+                // the parent's erased method to the adapter method shared with sibling interfaces.
+                final Method target = inherited.isBridge() ? bridgeTarget(inherited) : inherited;
+                join(stub, HandlerSignature.erased(target));
+                final Type parameter = normalizedParameter(target);
+                if (override != null && !override.equals(parameter)) {
+                    throw new IllegalArgumentException("Conflicting interface overrides of " + declaration);
+                }
+                override = parameter;
+            }
+            return override == null ? normalizedParameter(declaration) : override;
+        }
+
+        private Type normalizedParameter(final Method method) {
+            final Type parameter = signatureParameter(method, bindings.get(method.getDeclaringClass()));
+            if (parameter instanceof ParameterizedSignature || parameter instanceof ArraySignature) {
+                // Without an actual on(List), on(List<Integer>) and an inherited on(T) specialized
+                // to List<String> remain independent overloads.
+                final Class<?> erasure = eventType(parameter, Map.of());
+                if (rawDeclarations.contains(new HandlerSignature(method.getName(), erasure))) {
+                    return erasure;
+                }
+            }
+            return parameter;
+        }
+    }
+
+    private static Method bridgeTarget(final Method method) {
+        // Resolve in the class that generated the bridge. For example, Mid<U extends Number> may override
+        // Base<U>.on(U) with on(Number). A later subclass fixing U to Integer still invokes on(Number).
+        final Class<?> bridgeOwner = method.getDeclaringClass();
+        final String name = method.getName();
+        final Class<?> erasedType = method.getParameterTypes()[0];
+        final Map<Class<?>, Map<TypeVariable<?>, Type>> bindings = typeBindings(bridgeOwner, true);
+        final List<Method> implementations = new ArrayList<>();
+        Type bridgedType = null;
+
+        for (final var entry : bindings.entrySet()) {
+            for (final Method member : entry.getKey().getDeclaredMethods()) {
+                if (!member.getName().equals(name) || member.getParameterCount() != 1 || member.isBridge() || Modifier.isStatic(member.getModifiers())
+                        || !isOverridableFrom(member, bridgeOwner)) {
+                    continue;
+                }
+
+                if (member.getParameterTypes()[0] == erasedType && bridgedType == null) {
+                    bridgedType = signatureParameter(member, entry.getValue());
+                }
+                if (!Modifier.isAbstract(member.getModifiers()) || entry.getKey() == bridgeOwner) {
+                    // Classes are visited most-specific first. A visibility bridge can forward to the
+                    // same erased signature in a hidden superclass. Excluding that implementation would
+                    // redirect it back to the generic ancestor and split one override into two handlers.
+                    implementations.add(member);
+                }
+            }
+        }
+
+        // A raw List parameter can override List<String> by erasure, but List<Integer> cannot.
+        if (bridgedType == null) {
+            return method;
+        }
+        final Class<?> erasure = eventType(bridgedType, Map.of());
+        for (final Method implementation : implementations) {
+            final Type parameter = signatureParameter(implementation, bindings.get(implementation.getDeclaringClass()));
+            if (parameter.equals(bridgedType) || parameter == erasure) {
+                return implementation;
+            }
+        }
+        return method;
+    }
+
+    // A public override can widen access. Its non-public ancestor explains the bridge even
+    // though only public methods can contribute subscription metadata.
+    private static boolean isOverridableFrom(final Method member, final Class<?> owner) {
+        final int modifiers = member.getModifiers();
+        return Modifier.isPublic(modifiers) || Modifier.isProtected(modifiers)
+                || (!Modifier.isPrivate(modifiers) && member.getDeclaringClass().getPackage() == owner.getPackage());
+    }
+
+    // These structural keys are used only during discovery. Type arguments distinguish overloads
+    // even though both handlers will ultimately route events by the same raw class.
+    private record ParameterizedSignature(Class<?> rawType, Type owner, List<Type> arguments) implements Type {
+    }
+
+    private record ArraySignature(Type component) implements Type {
+    }
+
+    private record WildcardSignature(boolean lowerBounded, Type bound) implements Type {
+    }
+
+    private static Type signatureParameter(final Method method, final Map<TypeVariable<?>, Type> bindings) {
+        try {
+            final Type parameter = signatureType(method.getGenericParameterTypes()[0], bindings);
+            return parameter instanceof TypeVariable<?> ? eventType(parameter, bindings) : parameter;
+        } catch (final TypeNotPresentException e) {
+            return method.getParameterTypes()[0];
+        }
+    }
+
+    private static Type signatureType(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        if (type instanceof TypeVariable<?> variable) {
+            return bindings.getOrDefault(variable, variable);
+        }
+        if (type instanceof ParameterizedType parameterized) {
+            final List<Type> arguments = new ArrayList<>();
+            for (final Type argument : parameterized.getActualTypeArguments()) {
+                arguments.add(signatureType(argument, bindings));
+            }
+            return new ParameterizedSignature((Class<?>) parameterized.getRawType(), signatureType(parameterized.getOwnerType(), bindings), arguments);
+        }
+        if (type instanceof GenericArrayType array) {
+            final Type component = signatureType(array.getGenericComponentType(), bindings);
+            return component instanceof Class<?> clazz ? clazz.arrayType() : new ArraySignature(component);
+        }
+        if (type instanceof WildcardType wildcard) {
+            final Type[] lower = wildcard.getLowerBounds();
+            return new WildcardSignature(lower.length > 0, signatureType(lower.length > 0 ? lower[0] : wildcard.getUpperBounds()[0], bindings));
+        }
+        return type;
+    }
+
+    private static Class<?> resolvedParameter(final Method member, final Class<?> erasedType, final Map<TypeVariable<?>, Type> bindings) {
+        // Without a specialization the descriptor already gives the parameter type. Avoid parsing
+        // signatures and loading generic arguments when only the raw class is needed for routing.
+        if (bindings.isEmpty()) {
+            return erasedType;
+        }
+
+        try {
+            return eventType(member.getGenericParameterTypes()[0], bindings);
+        } catch (final TypeNotPresentException e) {
+            // A parameter such as List<OptionalType> can have an unavailable type argument.
+            // The raw List class is still sufficient for routing.
+            return erasedType;
+        }
     }
 
     /** An annotated handler declaration and its event type resolved against the subscriber class. */
@@ -1386,9 +1228,13 @@ public class EventBus {
     }
 
     /**
-     * @throws IllegalArgumentException if equally specific subscriber declarations have conflicting subscription settings
+     * @throws IllegalArgumentException if equally specific declarations disagree on settings or resolved event type
      */
-    private static Candidate mostSpecificSubscriber(final List<Candidate> candidates) throws IllegalArgumentException {
+    private static Candidate mostSpecificSubscriber(final List<Candidate> candidates, final boolean interfaceAdapter) throws IllegalArgumentException {
+        if (candidates.size() == 1) {
+            return candidates.getFirst();
+        }
+
         // Decide after collecting the whole hierarchy: a concrete override can resolve
         // otherwise conflicting annotations inherited from two unrelated interfaces.
         Candidate selected = null;
@@ -1404,82 +1250,126 @@ public class EventBus {
                 }
             }
             if (!overridden) {
-                if (selected != null && !selected.method.getAnnotation(Subscribe.class).equals(candidate.method.getAnnotation(Subscribe.class))) {
-                    throw new IllegalArgumentException("Conflicting @Subscribe declarations: " + selected.method + " and " + candidate.method);
+                if (selected != null && (selected.eventType != candidate.eventType
+                        || !selected.method.getAnnotation(Subscribe.class).equals(candidate.method.getAnnotation(Subscribe.class)))) {
+                    throw new IllegalArgumentException("Conflicting @Subscribe declarations: " + selected.method + " (" + selected.eventType.getTypeName()
+                            + ") and " + candidate.method + " (" + candidate.eventType.getTypeName() + ")");
                 }
-                selected = candidate;
+                // A proxy or synthetic interface adapter exposes separate stubs such as on(Object) and on(List).
+                // When the metadata agrees, prefer the narrower method in either interface order.
+                if (selected == null || !interfaceAdapter || selected.method.getParameterTypes()[0].isAssignableFrom(candidate.method.getParameterTypes()[0])) {
+                    selected = candidate;
+                }
             }
         }
         return selected;
     }
 
-    private static void collectTypeBindings(final java.lang.reflect.Type type, final Map<TypeVariable<?>, Class<?>> inherited,
-            final Map<Class<?>, Map<TypeVariable<?>, Class<?>>> result) {
-        if (type == null) {
+    private static Map<Class<?>, Map<TypeVariable<?>, Type>> typeBindings(final Class<?> root, final boolean forSignature) {
+        final Map<Class<?>, Map<TypeVariable<?>, Type>> result = new LinkedHashMap<>();
+        collectTypeBindings(root, Collections.emptyMap(), result, forSignature);
+        return result;
+    }
+
+    private static void collectTypeBindings(final Type type, final Map<TypeVariable<?>, Type> inherited, final Map<Class<?>, Map<TypeVariable<?>, Type>> result,
+            final boolean forSignature) {
+        if (type == null || type == Object.class) {
             return;
         }
         final Class<?> rawType = eventType(type, inherited);
         if (result.containsKey(rawType)) {
             return;
         }
-        final Map<TypeVariable<?>, Class<?>> bindings = new HashMap<>(inherited);
+
+        // A raw superclass can still supply the concrete target of a bridge, e.g. on(String).
+        // Walk its erased supertypes (JLS 4.8) so on(T) cannot be mistaken for a narrower overload.
+        final boolean erase = forSignature && !result.isEmpty() && type instanceof Class<?> && rawType.getTypeParameters().length > 0;
+        final Map<TypeVariable<?>, Type> bindings;
         if (type instanceof ParameterizedType parameterizedType) {
-            bindTypeParameters(parameterizedType, bindings);
+            bindings = new HashMap<>(inherited);
+            bindTypeParameters(parameterizedType, bindings, forSignature);
+        } else {
+            bindings = erase ? Collections.emptyMap() : inherited;
         }
         result.put(rawType, bindings);
-        collectTypeBindings(rawType.getGenericSuperclass(), bindings, result);
-        for (final java.lang.reflect.Type interfaceType : rawType.getGenericInterfaces()) {
-            collectTypeBindings(interfaceType, bindings, result);
+        collectTypeBindings(erase ? rawType.getSuperclass() : rawType.getGenericSuperclass(), bindings, result, forSignature);
+        for (final Type interfaceType : erase ? rawType.getInterfaces() : rawType.getGenericInterfaces()) {
+            collectTypeBindings(interfaceType, bindings, result, forSignature);
         }
     }
 
-    private static void bindTypeParameters(final ParameterizedType type, final Map<TypeVariable<?>, Class<?>> bindings) {
+    private static void bindTypeParameters(final ParameterizedType type, final Map<TypeVariable<?>, Type> bindings, final boolean forSignature) {
         final TypeVariable<?>[] variables = ((Class<?>) type.getRawType()).getTypeParameters();
-        final java.lang.reflect.Type[] arguments = type.getActualTypeArguments();
+        final Type[] arguments = type.getActualTypeArguments();
         // Resolve in the incoming lexical context before rebinding an owner or superclass
         // that swaps the same variables (for example Outer<B, A>.Base<A>).
-        final Map<TypeVariable<?>, Class<?>> additions = new HashMap<>();
+        final Type[] resolved = new Type[variables.length];
+        boolean hasWildcard = false;
         for (int i = 0; i < variables.length; i++) {
-            additions.put(variables[i], eventType(arguments[i], bindings));
+            resolved[i] = forSignature ? signatureType(arguments[i], bindings) : eventType(arguments[i], bindings);
+            hasWildcard |= !forSignature && arguments[i] instanceof WildcardType;
         }
         if (type.getOwnerType() instanceof ParameterizedType owner) {
-            bindTypeParameters(owner, bindings);
+            bindTypeParameters(owner, bindings, forSignature);
         }
-        bindings.putAll(additions);
-        // Capture conversion (JLS 5.1.10) also bounds a wildcard argument by the variable's declared bound, which may
-        // name the owner's or a sibling's variables, so this runs once they are bound: for Owner<T extends Number>,
-        // Owner<?>.Handler.handle(T) handles Numbers only, and resolving T to Object routed every event to it. When
-        // the two bounds are unrelated, the declared one wins, because it is what the erased method enforces.
         for (int i = 0; i < variables.length; i++) {
-            if (arguments[i] instanceof WildcardType) {
-                final Class<?> wildcardBound = bindings.remove(variables[i]);
-                final Class<?> declaredBound = eventType(variables[i], bindings);
-                bindings.put(variables[i], declaredBound.isAssignableFrom(wildcardBound) ? wildcardBound : declaredBound);
+            bindings.put(variables[i], resolved[i]);
+        }
+
+        // Capture conversion (JLS 5.1.10) also applies the variable's declared bound. It can refer to a
+        // later wildcard, as in Owner<T extends U, U extends Number>. Propagate refinements through the
+        // chain until stable. A dependency chain cannot be longer than the number of variables.
+        for (int pass = 0; hasWildcard && pass < variables.length; pass++) {
+            boolean changed = false;
+            for (int i = 0; i < variables.length; i++) {
+                if (arguments[i] instanceof WildcardType) {
+                    final Class<?> declaredBound = eventType(variables[i].getBounds()[0], bindings);
+                    if (!declaredBound.isAssignableFrom(eventType(variables[i], bindings))) {
+                        bindings.put(variables[i], declaredBound);
+                        changed = true;
+                    }
+                }
+            }
+            if (!changed) {
+                break;
             }
         }
     }
 
-    private static Class<?> eventType(final java.lang.reflect.Type type, final Map<TypeVariable<?>, Class<?>> bindings) {
-        return eventType(type, bindings, new HashSet<>());
+    private static Class<?> eventType(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        return eventType(type, bindings, null);
     }
 
-    private static Class<?> eventType(final java.lang.reflect.Type type, final Map<TypeVariable<?>, Class<?>> bindings, final Set<TypeVariable<?>> resolving) {
+    private static Class<?> eventType(final Type type, final Map<TypeVariable<?>, Type> bindings, Set<TypeVariable<?>> resolving) {
         if (type instanceof Class<?> clazz) {
             return clazz;
+        }
+        if (type instanceof ParameterizedSignature parameterized) {
+            return parameterized.rawType;
+        }
+        if (type instanceof ArraySignature array) {
+            return eventType(array.component, bindings, resolving).arrayType();
+        }
+        if (type instanceof WildcardSignature wildcard) {
+            return wildcard.lowerBounded ? Object.class : eventType(wildcard.bound, bindings, resolving);
         }
         if (type instanceof ParameterizedType parameterizedType) {
             return (Class<?>) parameterizedType.getRawType();
         }
         if (type instanceof GenericArrayType arrayType) {
-            return java.lang.reflect.Array.newInstance(eventType(arrayType.getGenericComponentType(), bindings, resolving), 0).getClass();
+            return eventType(arrayType.getGenericComponentType(), bindings, resolving).arrayType();
         }
         if (type instanceof TypeVariable<?> variable) {
-            final Class<?> resolved = bindings.get(variable);
-            if (resolved != null) {
-                return resolved;
+            final Type resolved = bindings.get(variable);
+            if (resolved instanceof Class<?> clazz) {
+                return clazz;
+            }
+            if (resolving == null) {
+                resolving = new HashSet<>();
             }
             if (resolving.add(variable)) {
-                return eventType(variable.getBounds()[0], bindings, resolving);
+                // A method bound such as <B extends A> can lead to a specialized class variable.
+                return eventType(resolved != null ? resolved : variable.getBounds()[0], bindings, resolving);
             }
         }
         if (type instanceof WildcardType wildcard) {
@@ -1489,242 +1379,148 @@ public class EventBus {
     }
 
     /**
-     * Registers a {@link Subscriber} interface implementation with a specific event ID.
-     * This method is specifically designed for lambda expressions and anonymous inner classes
-     * that implement the {@link Subscriber} interface.
+     * Registers a functional subscriber with an optional event ID override.
+     * A lambda or method reference targeting {@code Subscriber<E>} directly has no runtime
+     * type argument. It requires an ID and receives every event on that ID, so use one payload
+     * type per ID to avoid cast failures. See {@link Subscriber} for typed alternatives.
      *
-     * <p>A lambda or method reference typed as {@code Subscriber<E>} itself has no runtime type argument, so it
-     * is registered for event type {@code Object} and is invoked for every event posted with {@code eventId}; an
-     * event it cannot accept fails inside the callback, and that failure is logged. Post only events it accepts
-     * on that ID, or filter by type with a named or anonymous class, or a lambda targeting a sub-interface that
-     * fixes {@code E}, each of which keeps its type argument.</p>
-     *
-     * <p><b>Usage Examples:</b></p>
      * <pre>{@code
-     * eventBus.register((Subscriber<String>) event -> {
-     *     System.out.println("Lambda received: " + event);
-     * }, "stringEvents");
+     * Subscriber<String> listener = System.out::println;
+     * eventBus.register(listener, "messages");
      * }</pre>
      *
-     * @param subscriber the {@code Subscriber} implementation to register
-     * @param eventId the event ID to filter events; must be non-empty when the subscriber is identified as a lambda subscriber
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code subscriber} is {@code null}, if inherited {@code @Subscribe} declarations of a handler method
-     *         conflict, or if no subscriber methods are found.
-     * @throws RuntimeException if a {@code @Subscribe} method of the subscriber's class or a superclass is {@code static} (whatever its visibility),
-     *         or if a {@code public} instance {@code @Subscribe} method of the class or any supertype does not declare exactly one parameter, or ({@link java.lang.reflect.InaccessibleObjectException})
-     *         if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library
-     * @throws IllegalStateException if the subscriber is identified as a lambda subscriber and {@code eventId} is empty or {@code null}
+     * @param subscriber the subscriber to register
+     * @param eventId the override, or {@code null} or empty to keep each handler's ID
+     * @return this bus
+     * @throws IllegalArgumentException if the subscriber is null, has no handlers, has an invalid
+     *         {@link Subscribe} declaration or inherits conflicting handler settings or event types
+     * @throws IllegalStateException if an unannotated {@link Subscriber#on(Object)} resolves to {@code Object}
+     *         and the ID is null or empty
+     * @throws RuntimeException if a handler cannot be made accessible
+     * @see #register(Object, String, ThreadMode)
      */
-    public EventBus register(final Subscriber<?> subscriber, final String eventId) throws IllegalArgumentException, RuntimeException, IllegalStateException {
-        N.checkArgNotNull(subscriber, cs.subscriber);
-
-        return register(subscriber, eventId, null);
+    public EventBus register(final Subscriber<?> subscriber, final String eventId) {
+        return register((Object) subscriber, eventId, null);
     }
 
     /**
-     * Registers a {@link Subscriber} interface implementation with both event ID and thread mode.
-     * This method provides full control over how lambda-based subscribers receive events.
+     * Registers a functional subscriber with optional event ID and thread mode overrides.
+     * The same type erasure and ID rules apply as for {@link #register(Subscriber, String)}.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.register((Subscriber<User>) user -> {
-     *     // Process user on background thread
-     *     processUser(user);
-     * }, "userUpdates", ThreadMode.THREAD_POOL_EXECUTOR);
-     * }</pre>
-     *
-     * @param subscriber the {@code Subscriber} implementation to register
-     * @param eventId the event ID to filter events; must be non-empty when the subscriber is identified as a lambda subscriber
-     * @param threadMode the thread mode override for event delivery, or {@code null} to use the thread mode declared in each subscriber method's {@link Subscribe} annotation
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code subscriber} is {@code null}, if {@code threadMode} is not supported, if inherited {@code @Subscribe}
-     *         declarations of a handler method conflict, or if no subscriber methods are found.
-     * @throws RuntimeException if a {@code @Subscribe} method of the subscriber's class or a superclass is {@code static} (whatever its visibility),
-     *         or if a {@code public} instance {@code @Subscribe} method of the class or any supertype does not declare exactly one parameter, or ({@link java.lang.reflect.InaccessibleObjectException})
-     *         if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library
-     * @throws IllegalStateException if the subscriber is identified as a lambda subscriber and {@code eventId} is empty or {@code null}
+     * @param subscriber the subscriber to register
+     * @param eventId the override, or {@code null} or empty to keep each handler's ID
+     * @param threadMode the override, or {@code null} to keep each handler's mode
+     * @return this bus
+     * @throws IllegalArgumentException if the subscriber is null, has no handlers, has an invalid
+     *         {@link Subscribe} declaration or inherits conflicting handler settings or event types,
+     *         or the thread mode is unsupported
+     * @throws IllegalStateException if an unannotated {@link Subscriber#on(Object)} resolves to {@code Object}
+     *         and the ID is null or empty
+     * @throws RuntimeException if a handler cannot be made accessible
+     * @see #register(Object, String, ThreadMode)
      */
-    public EventBus register(final Subscriber<?> subscriber, final String eventId, final ThreadMode threadMode)
-            throws IllegalArgumentException, RuntimeException, IllegalStateException {
-        N.checkArgNotNull(subscriber, cs.subscriber);
-
-        final Object tmp = subscriber;
-        return register(tmp, eventId, threadMode);
+    public EventBus register(final Subscriber<?> subscriber, final String eventId, final ThreadMode threadMode) {
+        return register((Object) subscriber, eventId, threadMode);
     }
 
     /**
-     * Unregisters a previously registered subscriber.
-     * All event subscriptions for this subscriber will be removed.
-     * This method should be called when a subscriber is no longer needed to prevent memory leaks.
-     * If the subscriber was not previously registered, this method does nothing.
-     * Registration and unregistration are serialized with each other; a concurrent post may observe the registry
-     * before or after the change. Events already selected for dispatch, including queued asynchronous deliveries,
-     * may still be delivered.
+     * Removes every handler belonging to this exact subscriber instance. Passing null or an
+     * unregistered subscriber has no effect. A post that already selected the subscriber, including
+     * a queued executor task, may still invoke it.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.unregister(mySubscriber);
-     * // Future posts will not select mySubscriber; deliveries already queued may still run.
-     * }</pre>
-     *
-     * @param subscriber the subscriber to unregister
-     * @return this {@code EventBus} instance for method chaining
+     * @param subscriber the instance originally passed to {@code register}
+     * @return this bus
      */
     public EventBus unregister(final Object subscriber) {
         if (logger.isDebugEnabled()) {
             logger.debug("Unregistering subscriber: {}", diagnosticString(subscriber));
         }
 
-        List<SubIdentifier> subEvents = null;
-
-        synchronized (stickyDeliveryLock) {
-            synchronized (registeredSubMap) {
-                subEvents = registeredSubMap.remove(subscriber);
-
-                if (removeNoEventIdSubs(subEvents)) {
-                    noEventIdSubs = null;
-                }
-            }
-
-            if (subEvents != null) {
-                synchronized (registeredEventIdSubMap) {
-                    removeFromEventIdSubMap(subEvents, true);
-                }
+        synchronized (routes) {
+            final SubIdentifier[] previous = registrations.remove(subscriber);
+            if (previous != null) {
+                replaceHandlers(previous, NO_SUBS);
             }
         }
 
         return this;
     }
 
-    /**
-     * Removes the handlers of {@code subs} that have no effective event ID from {@link #noEventIdSubSet}. The caller
-     * must hold {@link #registeredSubMap}'s monitor.
-     *
-     * @param subs the handlers being removed, possibly {@code null}
-     * @return {@code true} if any handler was removed, so the no-event-ID delivery snapshot is stale
-     */
-    private boolean removeNoEventIdSubs(final List<SubIdentifier> subs) {
-        boolean removed = false;
-
-        if (subs != null) {
-            for (final SubIdentifier sub : subs) {
-                if (sub.eventId == null && noEventIdSubSet.remove(sub)) {
-                    removed = true;
-                }
+    /** Updates only the affected routes while holding the registry lock. */
+    private void replaceHandlers(final SubIdentifier[] previous, final SubIdentifier[] replacement) {
+        // Remove first because equal handlers can carry different filter histories.
+        if (previous != null) {
+            for (final SubIdentifier sub : previous) {
+                final Route route = routeFor(sub.eventId);
+                route.handlers.remove(sub);
+                route.snapshot = null;
             }
         }
 
-        return removed;
-    }
-
-    /**
-     * Removes the given subscriber identifiers from the event-id index ({@code registeredEventIdSubMap})
-     * and invalidates the corresponding cached snapshots in {@code listOfEventIdSubMap}. The caller must hold
-     * {@code registeredEventIdSubMap}'s monitor.
-     *
-     * @param subEventsToRemove the subscriber identifiers to remove
-     * @param removeEmptySets whether to drop an event ID whose subscriber set becomes empty; {@code false} when the
-     *        caller will add replacement handlers and then call {@link #removeEmptyEventIds(List)} itself
-     */
-    private void removeFromEventIdSubMap(final List<SubIdentifier> subEventsToRemove, final boolean removeEmptySets) {
-        /*
-         * Every identifier in the index is filed under its own (non-empty) eventId - see register(...) - so
-         * only those keys can be affected. Looking them up directly keeps unregister O(identifiers removed)
-         * instead of O(all event IDs), and leaves the cached delivery lists of unaffected event IDs intact
-         * (they are only ever built from, and invalidated with, the index under this same lock).
-         */
-        for (final SubIdentifier sub : subEventsToRemove) {
-            if (sub.eventId == null) {
-                continue;
-            }
-
-            final Set<SubIdentifier> eventSubs = registeredEventIdSubMap.get(sub.eventId);
-
-            if (eventSubs != null && eventSubs.remove(sub)) {
-                if (removeEmptySets && eventSubs.isEmpty()) {
-                    registeredEventIdSubMap.remove(sub.eventId);
-                }
-
-                listOfEventIdSubMap.remove(sub.eventId);
-            }
+        for (final SubIdentifier sub : replacement) {
+            final Route route = sub.eventId == null ? unqualifiedRoute : routes.computeIfAbsent(sub.eventId, id -> new Route());
+            route.handlers.add(sub);
+            route.snapshot = null;
         }
-    }
 
-    /**
-     * Drops each event ID of {@code subs} whose subscriber set is empty, so that IDs nobody listens on any more are
-     * not retained. The caller must hold {@code registeredEventIdSubMap}'s monitor.
-     *
-     * @param subs the handlers whose event IDs to check
-     */
-    private void removeEmptyEventIds(final List<SubIdentifier> subs) {
-        for (final SubIdentifier sub : subs) {
-            if (sub.eventId != null) {
-                final Set<SubIdentifier> eventSubs = registeredEventIdSubMap.get(sub.eventId);
-
-                if (eventSubs != null && eventSubs.isEmpty()) {
-                    registeredEventIdSubMap.remove(sub.eventId);
-                    listOfEventIdSubMap.remove(sub.eventId);
+        // A missing route is visible to lock-free readers immediately. Defer removal until every
+        // affected snapshot is stale and a same-ID replacement has had a chance to reuse the route.
+        if (previous != null) {
+            for (final SubIdentifier sub : previous) {
+                if (sub.eventId != null) {
+                    final Route route = routes.get(sub.eventId);
+                    if (route != null && route.handlers.isEmpty()) {
+                        routes.remove(sub.eventId);
+                    }
                 }
             }
         }
     }
 
+    private Route routeFor(final String eventId) {
+        return eventId == null ? unqualifiedRoute : routes.get(eventId);
+    }
+
     /**
-     * Posts an event to subscribers that have no event ID filter.
-     * The event is delivered to every handler that has no effective event ID (its subscriber was registered
-     * without an event ID and its {@link Subscribe} annotation declares none) and whose parameter type is
-     * assignable from the event's runtime type (or, for a {@code strictEventType} handler, equal to it).
-     * Ordering and failure handling are as described for {@link #post(String, Object)}.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.post("Hello World");
-     * eventBus.post(new UserLoginEvent(userId));
-     * }</pre>
+     * Posts to handlers without an event ID. Equivalent to
+     * {@link #post(String, Object) post(null, event)}.
      *
      * @param event the event to post
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code event} is {@code null}.
+     * @return this bus
+     * @throws IllegalArgumentException if the event is null
      */
     public EventBus post(final Object event) throws IllegalArgumentException {
-        // No (String) cast: this call compiles only while post(String, Object) is the sole two-argument post.
         return post(null, event);
     }
 
     /**
-     * Posts an event with an optional event ID.
-     * When {@code eventId} is non-{@code null} and non-empty, the event is delivered only to handlers whose
-     * effective event ID equals it: handlers of subscribers registered with that event ID, and handlers whose
-     * {@link Subscribe#eventId()} specifies it when their subscriber was registered without an event ID (a
-     * registration-time event ID replaces the annotation's). The handler must also accept the event's runtime
-     * type (exactly, for a {@code strictEventType} handler).
-     * When {@code eventId} is {@code null} or empty, the event is delivered to all subscribers that
-     * have no event ID filter (equivalent to calling {@link #post(Object)}).
+     * Posts the same event object to matching handlers in unspecified order. A non-empty ID
+     * selects only handlers with that exact ID. A null or empty ID selects only handlers without
+     * an ID. Type matching follows {@link #subscribers(String, Class)}.
      *
-     * <p>The order in which matching handlers are invoked is unspecified. A failure delivering to one handler
-     * (an exception from the handler, from the event's {@code equals()} while deduplicating, or a
-     * {@link RejectedExecutionException} from the executor) is logged and does not stop delivery to the others.
-     * An {@link Error} thrown by the handler is logged too, but one thrown on the posting thread outside it (by the
-     * executor, or by the event's {@code equals()} while deduplicating) propagates, skipping the remaining
-     * handlers. Handlers are
-     * selected from a snapshot, so a subscriber unregistered concurrently with this call may still receive it.</p>
+     * <p>The bus selects handlers from a snapshot. Registration changes made by a callback affect
+     * later posts, including nested posts. Synchronous callbacks run before this method returns.
+     * For executor delivery the bus waits only for submission. A custom executor may run inline.</p>
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.post("userEvents", new UserLoginEvent(userId));
-     * // Only subscribers associated with "userEvents" will receive this
-     * }</pre>
+     * <p>The bus logs callback failures (including {@link Error}), exceptions from deduplication
+     * and submission exceptions such as {@link RejectedExecutionException}, then continues
+     * delivery. An {@link Error} from the executor or a deduplication comparison propagates
+     * to the caller and stops delivery to the remaining handlers.</p>
      *
-     * @param eventId the event ID for filtering subscribers, or {@code null} (or empty) to deliver to subscribers without a specific event ID
+     * <p>If an executor queues a task and then throws before delivery begins, a handler using
+     * {@link Subscribe#intervalMillis() throttling} or {@link Subscribe#deduplicate() deduplication}
+     * releases its pending attempt and skips the late task. A handler with neither filter can
+     * still run if the executor later executes the task.</p>
+     *
+     * @param eventId the ID to match, or null or empty for handlers without an ID
      * @param event the event to post
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code event} is {@code null}.
+     * @return this bus, regardless of the number of matches
+     * @throws IllegalArgumentException if the event is null
      */
     public EventBus post(final String eventId, final Object event) throws IllegalArgumentException {
         N.checkArgNotNull(event, cs.event);
 
-        final String normalizedEventId = Strings.isEmpty(eventId) ? null : eventId;
+        final String normalizedEventId = normalizeEventId(eventId);
 
         dispatchToSubscribers(resolveSubscribers(normalizedEventId), event);
 
@@ -1732,73 +1528,35 @@ public class EventBus {
     }
 
     /**
-     * Resolves (and lazily caches) the candidate handlers for the given normalized event ID: those without an
-     * effective event ID for {@code null}, otherwise those filed under that ID. Only snapshots for registered IDs
-     * are cached; absent IDs are not retained. This is the snapshot/decision step of a post; it acquires the
-     * relevant map lock briefly but performs no dispatch. {@link #postSticky} calls this while holding
-     * {@link #stickyDeliveryLock} so that its delivery decision is ordered against a concurrent {@link #register}.
-     *
-     * @param normalizedEventId the event ID, or {@code null} for none
-     * @return the candidate handlers; callers must not modify the returned array
+     * Returns an immutable snapshot for a normalized ID. Missing IDs never allocate a route.
+     * After invalidation only the first lookup needs to copy the handler set.
      */
-    private SubIdentifier[] resolveSubscribers(final String normalizedEventId) {
-        if (normalizedEventId == null) {
-            SubIdentifier[] subs = noEventIdSubs;
-
-            if (subs == null) {
-                synchronized (registeredSubMap) {
-                    subs = noEventIdSubs; // re-read inside lock to avoid double initialisation
-
-                    if (subs == null) {
-                        // Pre-filtered: event-ID handlers can never match a post without an ID, and scanning them on
-                        // every such post made its cost grow with every subscriber registered under any event ID.
-                        subs = noEventIdSubSet.toArray(NO_SUBS);
-                        noEventIdSubs = subs;
-                    }
-                }
-            }
-
-            return subs;
+    private SubIdentifier[] resolveSubscribers(final String eventId) {
+        final Route route = routeFor(eventId);
+        if (route == null) {
+            return NO_SUBS;
         }
 
-        SubIdentifier[] subs = listOfEventIdSubMap.get(normalizedEventId);
+        final SubIdentifier[] snapshot = route.snapshot;
+        if (snapshot != null) {
+            return snapshot;
+        }
 
-        if (subs == null) {
-            // Lock-free miss for an ID nobody listens on: such a post linearizes before any racing register. (A
-            // re-registration never makes the ID look absent: register keeps its key until the new handlers are in.)
-            // postSticky still sees every register that precedes it, because both run under stickyDeliveryLock.
-            if (!registeredEventIdSubMap.containsKey(normalizedEventId)) {
+        synchronized (routes) {
+            // The route may have been removed and recreated while acquiring the lock.
+            final Route current = routeFor(eventId);
+            if (current == null) {
                 return NO_SUBS;
             }
-
-            synchronized (registeredEventIdSubMap) {
-                subs = listOfEventIdSubMap.get(normalizedEventId); // re-read inside lock to avoid double initialisation
-
-                if (subs == null) {
-                    final Set<SubIdentifier> registered = registeredEventIdSubMap.get(normalizedEventId);
-
-                    if (registered == null) {
-                        // Transient routing IDs must not accumulate forever as negative cache entries.
-                        return NO_SUBS;
-                    }
-
-                    subs = registered.toArray(NO_SUBS);
-                    listOfEventIdSubMap.put(normalizedEventId, subs);
-                }
+            if (current.snapshot == null) {
+                current.snapshot = current.handlers.toArray(NO_SUBS);
             }
-        }
 
-        return subs;
+            return current.snapshot;
+        }
     }
 
-    /**
-     * Dispatches {@code event} to every matching handler among the previously-resolved candidates. This is
-     * always called OUTSIDE {@link #stickyDeliveryLock} because {@code dispatch(...)} may execute
-     * subscriber code synchronously on the calling thread.
-     *
-     * @param subscribers candidates from {@link #resolveSubscribers(String)}, all filed under the posted event ID
-     * @param event the event to dispatch
-     */
+    /** Invokes matching handlers outside the registry lock, allowing reentrant posts and registration. */
     private void dispatchToSubscribers(final SubIdentifier[] subscribers, final Object event) {
         final Class<?> eventClass = event.getClass();
 
@@ -1815,65 +1573,55 @@ public class EventBus {
     }
 
     /**
-     * Posts a sticky event without an event ID. It is delivered immediately to current matching subscribers
-     * that have no event ID filter (as {@link #post(Object)} does) and retained, by identity, for replay to
-     * matching subscribers without an event ID that register later with {@code sticky=true} in their
-     * {@link Subscribe} annotation. Posting an instance that is already retained (under any event ID) moves it
-     * to "no event ID" and delivers it again; equal but distinct instances are retained separately.
+     * Posts and retains an event without an ID. Equivalent to
+     * {@link #postSticky(String, Object) postSticky(null, event)}. If this instance was previously
+     * retained under an ID, future replays use the unqualified channel.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * eventBus.postSticky(new AppConfiguration());
-     * // Later registered subscribers with sticky=true will receive this event
-     * }</pre>
-     *
-     * @param event the sticky event to post
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code event} is {@code null}.
+     * @param event the event to post and retain
+     * @return this bus
+     * @throws IllegalArgumentException if the event is null
      */
     public EventBus postSticky(final Object event) throws IllegalArgumentException {
         return postSticky(null, event);
     }
 
     /**
-     * Posts a sticky event with a specific event ID.
-     * The sticky event will be immediately delivered to current matching subscribers and retained for delivery to
-     * matching subscribers that register later with {@code sticky=true} in their {@link Subscribe} annotation.
-     * Sticky events are retained by identity ({@code ==}), not {@code equals()}: posting an instance that is
-     * already retained replaces its event ID (and delivers it again to current matching subscribers), while
-     * equal but distinct instances are each retained.
-     * When several retained sticky events match a newly registering sticky subscriber, the order in which
-     * they are replayed to it is unspecified. Immediate delivery follows {@link #post(String, Object)}, including
-     * its ordering and failure handling.
+     * Retains the original event and posts it to all matching handlers, including handlers that
+     * do not request replay. Live delivery follows {@link #post(String, Object)}. Future registrations
+     * replay matching events only for handlers with {@link Subscribe#sticky()} enabled.
      *
-     * <p><b>Usage Examples:</b></p>
+     * <p>The bus retains each instance once, even across different IDs. Equal but distinct objects
+     * are retained separately. A same-ID repost delivers the event again and preserves any replay
+     * already in progress. Moving the event to a different ID or removing it ends the earlier
+     * retention. See {@link #register(Object, String, ThreadMode)} for concurrent replay behavior.</p>
+     *
      * <pre>{@code
      * Configuration config = new Configuration();
-     * eventBus.postSticky("appConfig", config);
-     * // Future subscribers for "appConfig" with sticky=true will receive this
+     * bus.postSticky("config", config);
+     * bus.register(listener);
+     * bus.removeStickyEvent("config", config);
      * }</pre>
      *
-     * @param eventId the event ID to associate with the sticky event, or {@code null} (or empty) to retain it without a specific event ID
-     * @param event the sticky event to post
-     * @return this {@code EventBus} instance for method chaining
-     * @throws IllegalArgumentException if {@code event} is {@code null}.
+     * @param eventId the ID to associate with this instance, or null or empty for no ID
+     * @param event the event to post and retain
+     * @return this bus
+     * @throws IllegalArgumentException if the event is null
      */
     public EventBus postSticky(final String eventId, final Object event) throws IllegalArgumentException {
         N.checkArgNotNull(event, cs.event);
 
-        final String normalizedEventId = Strings.isEmpty(eventId) ? null : eventId;
+        final String normalizedEventId = normalizeEventId(eventId);
 
         final SubIdentifier[] subscribers;
 
-        // Record the sticky event AND resolve its delivery list atomically under stickyDeliveryLock so
-        // that, relative to a concurrent register(...), this event is delivered to a newly-registering
-        // sticky subscriber exactly once: either here (subscriber already visible) or by register's
-        // replay (event already recorded), never both. dispatch happens after the lock is released.
-        synchronized (stickyDeliveryLock) {
-            synchronized (stickyEventMap) {
-                stickyEventMap.put(event, normalizedEventId);
-
-                mapOfStickyEvent = null;
+        // Select live recipients in the same critical section as retention. A concurrent registration
+        // will either be included here or see this retention in its replay snapshot.
+        synchronized (routes) {
+            final StickyEvent retained = stickyEventMap.get(event);
+            // A same-ID repost is a new live delivery and preserves the replay already owed.
+            if (retained == null || !N.equals(retained.eventId, normalizedEventId)) {
+                stickyEventMap.put(event, new StickyEvent(event, normalizedEventId));
+                stickySnapshot = null;
             }
 
             subscribers = resolveSubscribers(normalizedEventId);
@@ -1885,50 +1633,33 @@ public class EventBus {
     }
 
     /**
-     * Removes {@code event} if that exact instance ({@code ==}, not {@code equals()}) is currently retained
-     * without an event ID; subscribers that register after this call returns will no longer receive it (a replay
-     * already handing it to a subscriber may still complete). An instance retained under
-     * an event ID is left in place; use {@link #removeStickyEvent(String, Object)}. A {@code null} event is never
-     * retained, so it returns {@code false}.
+     * Removes this instance if retained without an ID. Equivalent to
+     * {@link #removeStickyEvent(String, Object) removeStickyEvent(null, event)}.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Configuration config = getConfiguration();
-     * boolean removed = eventBus.removeStickyEvent(config);
-     * }</pre>
-     *
-     * @param event the sticky event to remove
-     * @return {@code true} if the event was removed, {@code false} otherwise
+     * @param event the original event instance
+     * @return true if the event was removed
      */
     public boolean removeStickyEvent(final Object event) {
         return removeStickyEvent(null, event);
     }
 
     /**
-     * Removes {@code event} if that exact instance ({@code ==}, not {@code equals()}) is currently retained under
-     * {@code eventId} ({@code null} or empty meaning no event ID).
+     * Removes an event only if the same instance is retained under the given ID. An equal but
+     * distinct object cannot remove it. Removal skips any pending replay that has yet to select
+     * the event. Already selected or queued callbacks may still run.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * Configuration config = getConfiguration();
-     * boolean removed = eventBus.removeStickyEvent("appConfig", config);
-     * }</pre>
-     *
-     * @param eventId the event ID the sticky event was posted with, or {@code null} or empty for no event ID
-     * @param event the sticky event to remove
-     * @return {@code true} if the event was removed, {@code false} otherwise
+     * @param eventId the ID to match, or null or empty for no ID
+     * @param event the original event instance
+     * @return true if the event was removed, or false for null or an absent event
      */
     public boolean removeStickyEvent(final String eventId, final Object event) {
-        final String normalizedEventId = Strings.isEmpty(eventId) ? null : eventId;
+        final String normalizedEventId = normalizeEventId(eventId);
 
-        synchronized (stickyEventMap) {
-            // postSticky stores event IDs normalized (null or non-empty), so the stored ID compares directly.
-            final String storedEventId = stickyEventMap.get(event);
-
-            if (N.equals(storedEventId, normalizedEventId) && (storedEventId != null || stickyEventMap.containsKey(event))) {
+        synchronized (routes) {
+            final StickyEvent retained = stickyEventMap.get(event);
+            if (retained != null && N.equals(retained.eventId, normalizedEventId)) {
                 stickyEventMap.remove(event);
-
-                mapOfStickyEvent = null;
+                stickySnapshot = null;
                 return true;
             }
         }
@@ -1937,62 +1668,35 @@ public class EventBus {
     }
 
     /**
-     * Removes every sticky event retained without an event ID whose runtime class is {@code eventType} or a
-     * subtype of it, matching {@link #stickyEvents(Class)}. A supertype therefore removes all of its subtypes too:
-     * {@code removeStickyEvents(Object.class)} removes every sticky event retained without an event ID.
+     * Removes all retained events without an ID that match {@link #stickyEvents(Class)}.
+     * Pass {@code Object.class} to remove every event without an ID.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * boolean removed = eventBus.removeStickyEvents(UserSession.class);
-     * // All UserSession (and UserSession subclass) sticky events with no event ID are removed
-     * }</pre>
-     *
-     * @param eventType the type, or a supertype, of the sticky events to remove; a primitive class matches its wrapper type
-     * @return {@code true} if one or more events were removed, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
+     * @param eventType the type or supertype to remove, with primitives treated as their wrappers
+     * @return true if any event was removed
+     * @throws IllegalArgumentException if the type is null
      */
     public boolean removeStickyEvents(final Class<?> eventType) throws IllegalArgumentException {
         return removeStickyEvents(null, eventType);
     }
 
     /**
-     * Removes every sticky event retained under {@code eventId} whose runtime class is {@code eventType} or a
-     * subtype of it, matching {@link #stickyEvents(String, Class)}; {@code Object.class} removes every sticky event
-     * retained under that ID.
+     * Removes all retained events matching {@link #stickyEvents(String, Class)}.
+     * Pass {@code Object.class} to remove every event on the specified ID.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * boolean removed = eventBus.removeStickyEvents("userSessions", UserSession.class);
-     * // All UserSession (and UserSession subclass) sticky events with the "userSessions" ID are removed
-     * }</pre>
-     *
-     * @param eventId the event ID to match, or {@code null} or empty for events retained without an event ID
-     * @param eventType the type, or a supertype, of the sticky events to remove; a primitive class matches its wrapper type
-     * @return {@code true} if one or more events were removed, {@code false} otherwise
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
+     * @param eventId the ID to match, or null or empty for no ID
+     * @param eventType the type or supertype to remove, with primitives treated as their wrappers
+     * @return true if any event was removed
+     * @throws IllegalArgumentException if the type is null
      */
     public boolean removeStickyEvents(final String eventId, final Class<?> eventType) throws IllegalArgumentException {
         N.checkArgNotNull(eventType, cs.eventType);
 
-        final String normalizedEventId = Strings.isEmpty(eventId) ? null : eventId;
+        final String normalizedEventId = normalizeEventId(eventId);
         final Class<?> matchType = wrapIfPrimitive(eventType);
-        final List<Object> keyToRemove = new ArrayList<>();
 
-        synchronized (stickyEventMap) {
-            // Stored event IDs are already normalized by postSticky.
-            for (final Map.Entry<Object, String> entry : stickyEventMap.entrySet()) {
-                if (N.equals(entry.getValue(), normalizedEventId) && matchType.isAssignableFrom(entry.getKey().getClass())) {
-                    keyToRemove.add(entry.getKey());
-                }
-            }
-
-            if (N.notEmpty(keyToRemove)) {
-                for (final Object event : keyToRemove) {
-                    stickyEventMap.remove(event);
-                }
-
-                mapOfStickyEvent = null;
-
+        synchronized (routes) {
+            if (stickyEventMap.values().removeIf(retained -> retained.matches(normalizedEventId, matchType))) {
+                stickySnapshot = null;
                 return true;
             }
         }
@@ -2001,230 +1705,127 @@ public class EventBus {
     }
 
     /**
-     * Removes all sticky events from this {@code EventBus}.
-     * After calling this method, no sticky events will be delivered to future subscribers.
+     * Clears all retained events across every ID. Registrations and already selected
+     * deliveries are unaffected.
      *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * boolean removed = eventBus.removeAllStickyEvents();
-     * // All sticky events are cleared
-     * }</pre>
-     *
-     * @return {@code true} if one or more sticky events were removed, {@code false} if there were
-     *         no sticky events to remove. The return type mirrors {@link #removeStickyEvent(Object)}
-     *         and {@link #removeStickyEvents(Class)} for family consistency.
+     * @return true if any event was removed
      */
     public boolean removeAllStickyEvents() {
-        synchronized (stickyEventMap) {
+        synchronized (routes) {
             if (stickyEventMap.isEmpty()) {
                 return false;
             }
 
-            stickyEventMap.clear();
-
-            mapOfStickyEvent = null;
+            // IdentityHashMap.clear() retains the entire backing table after a large burst.
+            stickyEventMap = new IdentityHashMap<>(0);
+            stickySnapshot = null;
 
             return true;
         }
     }
 
     /**
-     * Returns all sticky events of a specific type that were posted without an event ID.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Configuration> configs = eventBus.stickyEvents(Configuration.class);
-     * for (Configuration config : configs) {
-     *     processConfig(config);
-     * }
-     * }</pre>
+     * Returns retained events of the given type or its subtypes without an ID.
+     * Equivalent to {@link #stickyEvents(String, Class) stickyEvents(null, eventType)}.
      *
      * @param <T> the event type
-     * @param eventType the class type to search for; a primitive class matches its wrapper type
-     * @return a list, in unspecified order, of sticky events that can be assigned to the specified type
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
+     * @param eventType the type to match, with primitives treated as their wrappers
+     * @return a snapshot of the original instances in unspecified order
+     * @throws IllegalArgumentException if the type is null
      */
     public <T> List<T> stickyEvents(final Class<T> eventType) throws IllegalArgumentException {
         return stickyEvents(null, eventType);
     }
 
     /**
-     * Returns all sticky events of a specific type that were posted with the specified event ID.
-     * This allows retrieval of sticky events filtered by both type and ID.
-     *
-     * <p><b>Usage Examples:</b></p>
-     * <pre>{@code
-     * List<Configuration> userConfigs = eventBus.stickyEvents("userConfig", Configuration.class);
-     * }</pre>
+     * Returns retained events matching the ID and assignable to the given type.
+     * Changing the returned list leaves the retained events intact. The elements are shared
+     * with the bus, so mutating one can affect future replay.
      *
      * @param <T> the event type
-     * @param eventId the event ID to match, or {@code null} or empty for events retained without an event ID
-     * @param eventType the class type to search for; a primitive class matches its wrapper type
-     * @return a list, in unspecified order, of sticky events matching both the type and event ID
-     * @throws IllegalArgumentException if {@code eventType} is {@code null}.
+     * @param eventId the ID to match, or null or empty for no ID
+     * @param eventType the type to match, with primitives treated as their wrappers
+     * @return a snapshot of the original instances in unspecified order
+     * @throws IllegalArgumentException if the type is null
      */
     public <T> List<T> stickyEvents(final String eventId, final Class<T> eventType) throws IllegalArgumentException {
         N.checkArgNotNull(eventType, cs.eventType);
 
-        final String normalizedEventId = Strings.isEmpty(eventId) ? null : eventId;
-        // int.class is a Class<Integer>, so matching and casting through its wrapper is type-safe.
-        @SuppressWarnings("unchecked")
-        final Class<T> matchType = (Class<T>) wrapIfPrimitive(eventType);
-        final List<T> result = new ArrayList<>();
+        final String normalizedEventId = normalizeEventId(eventId);
+        final Class<T> matchType = wrapIfPrimitive(eventType);
+        final StickyEvent[] snapshot;
+        synchronized (routes) {
+            snapshot = retainedEvents();
+        }
 
-        synchronized (stickyEventMap) {
-            // Stored event IDs are already normalized by postSticky.
-            for (final Map.Entry<Object, String> entry : stickyEventMap.entrySet()) {
-                if (N.equals(entry.getValue(), normalizedEventId) && matchType.isAssignableFrom(entry.getKey().getClass())) {
-                    result.add(matchType.cast(entry.getKey()));
-                }
+        final List<T> result = new ArrayList<>();
+        for (final StickyEvent retained : snapshot) {
+            if (retained.matches(normalizedEventId, matchType)) {
+                result.add(matchType.cast(retained.event));
             }
         }
 
         return result;
     }
 
-    /**
-     * Checks if the specified thread mode is supported by this {@code EventBus}.
-     * Currently supports {@code DEFAULT} and {@code THREAD_POOL_EXECUTOR} modes.
-     *
-     * <p><b>Supported Thread Modes:</b></p>
-     * <ul>
-     *   <li>{@code null} or {@link ThreadMode#DEFAULT} - Events are delivered on the posting thread</li>
-     *   <li>{@link ThreadMode#THREAD_POOL_EXECUTOR} - Events are submitted to this bus's executor (background threads
-     *       for the default executor; a caller-supplied executor may run them on the posting thread)</li>
-     * </ul>
-     *
-     * <p>It is consulted only for the thread-mode override passed to {@code register(...)}; thread modes declared
-     * in {@link Subscribe} annotations are not checked against it.</p>
-     *
-     * <p>This and the other delivery internals are package-private: every constructor is private, so this class
-     * cannot be subclassed and {@code protected} access granted nothing beyond this package.</p>
-     *
-     * @param threadMode the thread mode to check, may be {@code null}
-     * @return {@code true} if the thread mode is supported, {@code false} otherwise
-     */
+    /** A null override preserves the thread mode declared on each handler. */
     boolean isSupportedThreadMode(final ThreadMode threadMode) {
         return threadMode == null || threadMode == ThreadMode.DEFAULT || threadMode == ThreadMode.THREAD_POOL_EXECUTOR;
     }
 
     /**
-     * Dispatches an event to a subscriber according to its thread mode configuration.
-     * This method determines whether to deliver the event synchronously or asynchronously
-     * based on the thread mode specified in the subscriber identifier.
+     * Filters on the posting thread before invoking the handler or submitting a task. Suppression never
+     * reaches the executor. A filtered submission becomes permanent when the executor returns normally
+     * or the callback starts, whichever comes first.
      *
-     * <p><b>Dispatch Behavior:</b></p>
-     * <ul>
-     *   <li>{@link ThreadMode#DEFAULT} - Event is delivered synchronously on the calling thread through
-     *       {@link #deliver(SubIdentifier, Object)}</li>
-     *   <li>{@link ThreadMode#THREAD_POOL_EXECUTOR} - Event is submitted to this bus's executor (a background thread for the
-     *       default executor; a caller-supplied executor may run it on the calling thread)</li>
-     * </ul>
+     * <p>If submission throws before either point, the reservation is released and a late task skips
+     * its callback. Posts suppressed while submission was pending are never retried. An unfiltered
+     * task has no reservation and can still run if the executor queued it before throwing.</p>
      *
-     * <p><b>Filtering:</b> Interval throttling and deduplication are decided here, on the calling thread
-     * and for both thread modes, so they follow the order and spacing in which events are <i>posted</i> rather
-     * than the order in which an executor happens to run them. A suppressed asynchronous event is never
-     * handed to the executor. An accepted asynchronous event is enqueued as an invoke-only task (it does not
-     * pass through {@link #deliver(SubIdentifier, Object)} again). Its reservation becomes permanent when
-     * {@link Executor#execute(Runnable)} returns successfully or the task begins its callback, whichever
-     * happens first. If any throwable escapes {@code execute} and the task has not begun its callback by the time
-     * this method handles it, the reservation is released so it cannot throttle or deduplicate later events (a task
-     * that begins first keeps its reservation and delivers the event, though the throwable still propagates); if the
-     * executor nevertheless runs a released task later, the task skips the callback (a subscriber without throttling or deduplication keeps no reservation, so its task
-     * still runs). The original throwable propagates from this method; public posting methods log exceptions,
-     * while errors propagate. (Throwables from the subscriber method itself, {@link Error}s included, never reach
-     * this point: they are always caught and logged around the reflective call.) Overlapping failed submissions are removed from the reservation history regardless
-     * of failure order; newer accepted submissions keep their filter state. An attempted callback still counts
-     * even if the callback fails or an inline executor subsequently throws. Events posted while a submission is
-     * still inside {@code execute} are filtered against it; if that submission then fails, the events it
-     * suppressed are not re-evaluated.</p>
-     *
-     * <p>For {@code THREAD_POOL_EXECUTOR}, an exception thrown by the event's {@code equals()} while
-     * deduplicating also propagates from this method, before anything is reserved or submitted; for
-     * {@code DEFAULT}, {@link #deliver(SubIdentifier, Object)} logs it.</p>
-     *
-     * @param identifier the subscriber identifier containing delivery configuration including thread mode,
-     *                   subscriber instance, and method to invoke
-     * @param event the event object to dispatch to the subscriber
-     * @throws IllegalArgumentException if the thread mode of {@code identifier} is not one of the supported values.
-     * @throws RejectedExecutionException if the thread mode is {@link ThreadMode#THREAD_POOL_EXECUTOR} and the executor
-     *         rejects the delivery task
+     * @param identifier the bound handler
+     * @param event the matching event
+     * @throws IllegalArgumentException if the handler's thread mode is unsupported
+     * @throws RejectedExecutionException if the executor rejects the delivery
      */
     void dispatch(final SubIdentifier identifier, final Object event) throws IllegalArgumentException, RejectedExecutionException {
         switch (identifier.threadMode) {
-            case DEFAULT:
-                deliver(identifier, event);
-
-                return;
-
-            case THREAD_POOL_EXECUTOR: {
-                // Reserve on the posting thread so the interval and the "previous event" follow post order and
-                // spacing (as documented on @Subscribe) rather than executor scheduling, and so a suppressed
-                // event is never enqueued. dispatch always runs outside every EventBus lock, as post(...) does.
+            case DEFAULT -> deliver(identifier, event);
+            case THREAD_POOL_EXECUTOR -> {
                 final Reservation reservation = reserve(identifier, event, false);
 
-                if (reservation.accepted) {
-                    try {
-                        executor.execute(() -> {
-                            // An executor may queue this task and still throw from execute (e.g. a
-                            // ScheduledThreadPoolExecutor that fails to start a worker). Its reservation was then
-                            // released, so delivering it now would bypass the throttling/deduplication state.
-                            if (identifier.commit(reservation)) {
-                                invoke(identifier, event);
-                            }
-                        });
-                        identifier.commit(reservation);
-                    } catch (final Throwable e) {
-                        // Give the filter state back unless an inline executor already attempted the callback.
-                        identifier.release(reservation);
-
-                        throw e;
-                    }
+                if (reservation == Reservation.UNFILTERED) {
+                    executor.execute(() -> invoke(identifier, event));
+                    return;
+                }
+                if (!reservation.accepted) {
+                    return;
                 }
 
-                return;
+                try {
+                    executor.execute(() -> {
+                        // A task queued by an executor that subsequently threw may run after rollback.
+                        if (identifier.commit(reservation)) {
+                            invoke(identifier, event);
+                        }
+                    });
+                    identifier.commit(reservation);
+                } catch (final Throwable e) {
+                    // A callback that started before execute threw has already committed the attempt.
+                    identifier.release(reservation);
+                    throw e;
+                }
             }
-
-            default:
-                throw new IllegalArgumentException("Unsupported thread mode: " + identifier.threadMode);
+            default -> throw new IllegalArgumentException("Unsupported thread mode: " + identifier.threadMode);
         }
     }
 
     /**
-     * Delivers an event to a specific subscriber method.
-     * This method handles interval filtering, deduplication, and actual method invocation
-     * by calling the subscriber's method via reflection. It is named {@code deliver}, not {@code post}, so that a
-     * {@code post(null, event)} call made within this package is not ambiguous with {@link #post(String, Object)}.
+     * Delivers synchronously. Filter state becomes permanent before logging or invoking the handler,
+     * including when either operation posts another event. Equality checks, logging and invocation
+     * run outside the handler monitor. Accepted callbacks may overlap.
      *
-     * <p><b>Thread Safety:</b> Filtering atomically reserves each accepted delivery attempt before
-     * logging or invoking the subscriber. Equality checks, logging and subscriber callbacks execute
-     * outside the filtering monitor, so reentrant posts cannot invert handler locks. Distinct accepted
-     * callbacks may execute concurrently. The reservation is committed before invoking the callback;
-     * failed callbacks still count as accepted attempts for throttling and deduplication.</p>
-     *
-     * <p><b>Event Filtering:</b></p>
-     * <ul>
-     *   <li><b>Interval Filtering:</b> If {@code intervalMillis} is set on the subscriber, events posted
-     *       within the specified interval (in milliseconds) will be ignored. This is useful for
-     *       throttling high-frequency events.</li>
-     *   <li><b>Deduplication:</b> If {@code deduplicate} is enabled, consecutive duplicate events
-     *       (determined by {@code equals()}) will be ignored. This prevents redundant processing
-     *       of unchanged data.</li>
-     * </ul>
-     *
-     * <p><b>Error Handling:</b> Any throwable thrown by the subscriber method ({@link Error}s included, since
-     * reflection wraps them), or any exception from the reflective invocation itself or from the event's
-     * {@code equals()} while deduplicating, is caught and logged; it is never propagated to the caller.</p>
-     *
-     * <p><b>Scope:</b> This method carries out {@link ThreadMode#DEFAULT} deliveries. For other direct callers
-     * in this package, it reserves and commits each accepted attempt before invoking the callback.
-     * Asynchronous ({@link ThreadMode#THREAD_POOL_EXECUTOR}) deliveries do <b>not</b> pass through it:
-     * {@link #dispatch(SubIdentifier, Object)} makes the reservation on the posting thread and the
-     * executor task invokes the subscriber method directly.</p>
-     *
-     * @param sub the subscriber identifier containing the method to invoke, subscriber instance,
-     *            and filtering configuration (interval, deduplicate)
-     * @param event the event object to deliver to the subscriber
+     * @param sub the bound handler
+     * @param event the matching event
      */
     void deliver(final SubIdentifier sub, final Object event) {
         try {
@@ -2284,7 +1885,7 @@ public class EventBus {
 
             if (sub.isSubscriberContract) {
                 // A plain interface call is markedly cheaper than reflection for the common lambda subscriber.
-                // Wrapping a failure as reflection would keeps logging identical, Errors included.
+                // Match Method.invoke's exception wrapping so both paths log callback failures alike.
                 try {
                     ((Subscriber<Object>) sub.instance).on(event);
                 } catch (final Throwable e) {
@@ -2298,16 +1899,13 @@ public class EventBus {
         }
     }
 
-    /** Describes application objects without letting a secondary diagnostic exception abort dispatch. */
+    /** Describes application objects without letting a broken description interrupt dispatch. */
     private static String diagnosticString(final Object value) {
         try {
             return N.toString(value);
-        } catch (final Exception | StackOverflowError e) {
-            // StackOverflowError is caught deliberately: N.toString(..) recurses without a guard into a
-            // self-containing collection or array, and a cyclic toString() (e.g. bidirectional entities) does the
-            // same. Either would otherwise escape the logging catch blocks, abort the post, and skip every
-            // remaining subscriber - or, with debug logging on, every delivery of that event.
-            // The fallback must not call application code, including the failing exception's toString().
+        } catch (final Exception | AssertionError | LinkageError | StackOverflowError e) {
+            // Debug logging can reach a broken toString(), a missing optional dependency, or a cyclic
+            // collection before the callback even starts. The fallback must never call application code.
             return value == null ? "null" : value.getClass().getName() + "@" + Integer.toHexString(System.identityHashCode(value));
         }
     }
@@ -2316,16 +1914,17 @@ public class EventBus {
      * Returns the wrapper class for a primitive type, or {@code type} itself otherwise. Events are always
      * objects, so primitive handler parameters and primitive query types are matched by their wrapper.
      */
-    private static Class<?> wrapIfPrimitive(final Class<?> type) {
-        return ClassUtil.isPrimitiveType(type) ? ClassUtil.wrap(type) : type;
+    @SuppressWarnings("unchecked")
+    private static <T> Class<T> wrapIfPrimitive(final Class<T> type) {
+        // Both int.class and Integer.class have type Class<Integer>. Guard the call because
+        // ClassUtil.wrap also converts primitive arrays, whose wrapper arrays have a different type.
+        return type.isPrimitive() && type != void.class ? (Class<T>) ClassUtil.wrap(type) : type;
     }
 
     /**
-     * The outcome of one filtering decision. A suppressed decision is the shared {@link #INTERVAL} or
-     * {@link #DUPLICATE} constant. An accepted decision is {@link #UNFILTERED} when the subscriber filters
-     * nothing and there is consequently no state to undo; otherwise it records the resulting filter state
-     * and its predecessor. Pending submissions retain that history so rejecting them in either order can
-     * restore the most recent non-rejected state. Successful submissions discard older history.
+     * Shared filtering decisions cover suppression, unfiltered delivery and synchronous acceptance.
+     * Only a filtered executor submission needs its own record. Pending submissions keep their
+     * predecessors so rejection in any order can restore the latest non-rejected state.
      */
     private static final class Reservation {
 
@@ -2337,6 +1936,9 @@ public class EventBus {
 
         /** Accepted by a subscriber that filters nothing, so no filter state was written. */
         static final Reservation UNFILTERED = new Reservation(true);
+
+        /** Accepted synchronously. Its state is permanent and lives directly on the handler. */
+        static final Reservation SYNCHRONOUS = new Reservation(true);
 
         /** Whether the delivery attempt was accepted and must now be carried out. */
         final boolean accepted;
@@ -2365,6 +1967,7 @@ public class EventBus {
 
         private Reservation(final boolean accepted) {
             this.accepted = accepted;
+            committed = accepted;
             lastPostTimeNanos = 0;
             hasPosted = false;
             previousEvent = null;
@@ -2423,18 +2026,7 @@ public class EventBus {
          */
         final boolean deduplicate;
 
-        /**
-         * {@code true} for the unannotated {@link Subscriber#on(Object)} contract method when its resolved event type
-         * is {@code Object} (a lambda, a method reference, or a raw, {@code Subscriber<Object>} or unbound generic
-         * implementation); such a subscriber requires an explicit event ID.
-         */
-        final boolean isPossibleLambdaSubscriber;
-
-        /**
-         * {@code true} when {@link #method} is {@link Subscriber#on(Object)} itself and {@link #instance} implements
-         * it, so the handler can be called through the interface instead of reflection. Derived from {@link #method}
-         * and {@link #instance}, so it takes no part in {@code equals}/{@code hashCode}.
-         */
+        /** Whether this is the unannotated {@link Subscriber#on(Object)} method, invoked directly through the interface. */
         final boolean isSubscriberContract;
 
         /**
@@ -2446,41 +2038,44 @@ public class EventBus {
         boolean hasPosted;
 
         /** The most recently accepted event, including failed callbacks, used when {@link #deduplicate} is {@code true}. */
-        Object previousEvent = null;
+        Object previousEvent;
 
-        /**
-         * Changes whenever a reservation updates or restores the filter state, including reentrant posts
-         * made by equality callbacks. This generation is independent of reservation identity and never
-         * rewinds when a rejected submission restores an earlier state.
-         */
-        private long reservationVersion;
-
-        /** Latest filter state, including pending submissions; guarded by this subscriber's monitor. */
+        /** Latest executor submission, including pending submissions. Guarded by this handler's monitor. */
         private Reservation currentReservation;
+
+        /** Detects accepted synchronous posts during equals(), even if they restore the same event object. */
+        private long synchronousVersion;
 
         private Reservation reservePost(final Object event, final boolean commitNow) {
             for (;;) {
                 final Object previous;
+                final Reservation observed;
                 final long version;
                 synchronized (this) {
                     final long now = intervalMillis > 0 ? System.nanoTime() : 0;
                     if (isWithinPostInterval(now)) {
                         return Reservation.INTERVAL;
                     }
-                    if (!deduplicate) {
+                    if (!deduplicate || previousEvent == null) {
                         return recordReservation(now, event, commitNow);
                     }
+                    if (event == previousEvent) {
+                        return Reservation.DUPLICATE;
+                    }
                     previous = previousEvent;
-                    version = reservationVersion;
+                    observed = currentReservation;
+                    version = synchronousVersion;
                 }
 
                 // equals() is application code: it may post to this or another handler. Revalidate
                 // the reservation afterward so concurrent/reentrant changes cannot admit a duplicate.
                 // Ask the posted event, not the previous one: a previous event whose equals() throws would otherwise
                 // fail every later post and, never being replaced, block this handler until it is unregistered.
-                final boolean duplicate = previous != null && N.equals(event, previous);
+                final boolean duplicate = event.equals(previous);
                 synchronized (this) {
-                    if (version != reservationVersion) {
+                    // A rejected nested submission can restore this exact state. Retrying equals in
+                    // that case can loop forever if each comparison triggers another rejection.
+                    if (observed != currentReservation || version != synchronousVersion) {
                         continue;
                     }
                     final long now = intervalMillis > 0 ? System.nanoTime() : 0;
@@ -2503,14 +2098,29 @@ public class EventBus {
             if (deduplicate) {
                 previousEvent = event;
             }
-            // A reservation committed on creation keeps no history, exactly as commit(..) would discard it: once it
-            // is permanent, no older state can ever be restored.
-            currentReservation = new Reservation(lastPostTimeNanos, hasPosted, previousEvent, commitNow ? null : currentReservation);
-            if (commitNow) {
-                currentReservation.committed = true;
+            // The handler's mode cannot change. A synchronous handler needs no rollback chain
+            // and can revalidate equality with a counter instead of allocating on every post.
+            if (commitNow && threadMode == ThreadMode.DEFAULT) {
+                synchronousVersion++;
+                return Reservation.SYNCHRONOUS;
             }
-            reservationVersion++;
+            currentReservation = new Reservation(lastPostTimeNanos, hasPosted, previousEvent, currentReservation);
+            if (commitNow) {
+                commitUnderLock(currentReservation);
+            }
             return currentReservation;
+        }
+
+        private static void commitUnderLock(final Reservation reservation) {
+            // Older execute calls can still be blocked and hold their reservations directly. Detach
+            // every obsolete link so those calls cannot retain an entire chain of earlier events.
+            Reservation cursor = reservation;
+            while (cursor.previous != null) {
+                final Reservation older = cursor.previous;
+                cursor.previous = null;
+                cursor = older;
+            }
+            reservation.committed = true;
         }
 
         /**
@@ -2521,7 +2131,7 @@ public class EventBus {
          *         attempted; {@code true} otherwise, including for shared decisions that wrote no filter state
          */
         boolean commit(final Reservation reservation) {
-            if (!reservation.accepted || reservation == Reservation.UNFILTERED || reservation.committed) {
+            if (!reservation.accepted || reservation.committed) {
                 return true;
             }
 
@@ -2531,8 +2141,7 @@ public class EventBus {
                 }
 
                 if (!reservation.committed) {
-                    reservation.previous = null;
-                    reservation.committed = true;
+                    commitUnderLock(reservation);
                 }
 
                 return true;
@@ -2549,8 +2158,7 @@ public class EventBus {
          *                    (suppressed events or an unfiltered subscriber) are ignored
          */
         void release(final Reservation reservation) {
-            if (!reservation.accepted || reservation == Reservation.UNFILTERED || reservation.committed) {
-                // Shared decisions wrote no state, and permanent reservations can never be undone.
+            if (!reservation.accepted || reservation.committed) {
                 return;
             }
 
@@ -2584,10 +2192,6 @@ public class EventBus {
                 lastPostTimeNanos = currentReservation == null ? 0 : currentReservation.lastPostTimeNanos;
                 hasPosted = currentReservation != null && currentReservation.hasPosted;
                 previousEvent = currentReservation == null ? null : currentReservation.previousEvent;
-
-                // Invalidate the deduplication snapshot of any equals() call still running against the
-                // released reservation, so it re-reads the restored previous event instead of the released one.
-                reservationVersion++;
             }
         }
 
@@ -2611,7 +2215,7 @@ public class EventBus {
         /**
          * Constructs a prototype {@code SubIdentifier} from a subscriber method. The resulting instance has no
          * subscriber object ({@link #instance} is {@code null}) and is used as a template to create bound instances
-         * via {@link #SubIdentifier(SubIdentifier, Object, String, ThreadMode)}. Makes {@code method} accessible.
+         * via {@link #SubIdentifier(SubIdentifier, Object, String, ThreadMode)}. Makes reflective handlers accessible.
          *
          * @param method the subscriber method annotated with {@link Subscribe}, or the {@code on} method
          *               of a {@link Subscriber} implementation
@@ -2630,9 +2234,10 @@ public class EventBus {
             intervalMillis = subscribe == null ? 0 : subscribe.intervalMillis();
             deduplicate = subscribe != null && subscribe.deduplicate();
 
-            isPossibleLambdaSubscriber = Subscriber.class.isAssignableFrom(method.getDeclaringClass()) && method.getName().equals("on")
-                    && parameterType.equals(Object.class) && subscribe == null;
-            isSubscriberContract = false; // a prototype has no instance to call
+            isSubscriberContract = method.getDeclaringClass() == Subscriber.class;
+            if (isSubscriberContract) {
+                return; // Direct interface dispatch needs no reflective access override.
+            }
 
             // setAccessible is caller-sensitive: under JPMS it checks the calling module. Calling it here honors a
             // package opened to this event bus module, which ClassUtil.setAccessible (whose module is abacus-common)
@@ -2670,8 +2275,7 @@ public class EventBus {
             sticky = sub.sticky;
             intervalMillis = sub.intervalMillis;
             deduplicate = sub.deduplicate;
-            isPossibleLambdaSubscriber = sub.isPossibleLambdaSubscriber;
-            isSubscriberContract = method.getDeclaringClass() == Subscriber.class && obj instanceof Subscriber;
+            isSubscriberContract = sub.isSubscriberContract;
         }
 
         /**
@@ -2708,8 +2312,7 @@ public class EventBus {
             h = 31 * h + N.hashCode(strictEventType);
             h = 31 * h + N.hashCode(sticky);
             h = 31 * h + N.hashCode(intervalMillis);
-            h = 31 * h + N.hashCode(deduplicate);
-            return 31 * h + N.hashCode(isPossibleLambdaSubscriber);
+            return 31 * h + N.hashCode(deduplicate);
         }
 
         @SuppressFBWarnings
@@ -2720,10 +2323,9 @@ public class EventBus {
             }
 
             if (obj instanceof SubIdentifier other) {
-                return instance == other.instance && N.equals(method, other.method) && N.equals(parameterType, other.parameterType)
-                        && N.equals(eventId, other.eventId) && N.equals(threadMode, other.threadMode) && N.equals(strictEventType, other.strictEventType)
-                        && N.equals(sticky, other.sticky) && N.equals(intervalMillis, other.intervalMillis) && N.equals(deduplicate, other.deduplicate)
-                        && N.equals(isPossibleLambdaSubscriber, other.isPossibleLambdaSubscriber);
+                return instance == other.instance && method.equals(other.method) && parameterType == other.parameterType && N.equals(eventId, other.eventId)
+                        && threadMode == other.threadMode && strictEventType == other.strictEventType && sticky == other.sticky
+                        && intervalMillis == other.intervalMillis && deduplicate == other.deduplicate;
             }
 
             return false;
@@ -2733,8 +2335,7 @@ public class EventBus {
         public String toString() {
             return "{obj=" + diagnosticString(instance) + ", method=" + N.toString(method) + ", parameterType=" + N.toString(parameterType) + ", eventId="
                     + N.toString(eventId) + ", threadMode=" + N.toString(threadMode) + ", strictEventType=" + N.toString(strictEventType) + ", sticky="
-                    + N.toString(sticky) + ", interval=" + N.toString(intervalMillis) + ", deduplicate=" + N.toString(deduplicate)
-                    + ", isPossibleLambdaSubscriber=" + N.toString(isPossibleLambdaSubscriber) + "}";
+                    + N.toString(sticky) + ", interval=" + intervalMillis + ", deduplicate=" + deduplicate + "}";
         }
 
     }

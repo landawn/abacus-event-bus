@@ -1,27 +1,28 @@
 {
   "library": {
     "name": "abacus-event-bus",
-    "version": "1.1.1",
-    "generated_at": "2026-11-03",
+    "version": "1.1.2",
+    "generated_at": "2026-12-12",
     "java_target": "21",
     "source": {
-      "git_sha": "6115f183239876262c32c1a276a288ec8a4736eb"
+      "git_sha": "7b641e859ae0a74e8dfdcc1eae28a3ecae0077fd"
     }
   },
   "packages": [
     {
       "name": "com.landawn.abacus.eventbus",
-      "summary": "A lightweight, thread-safe publish-subscribe event system for loosely coupled components.",
+      "summary": "Publishes Java objects to matching handlers on a thread-safe EventBus.",
       "types": [
         {
           "fqn": "com.landawn.abacus.eventbus.EventBus",
           "name": "EventBus",
           "kind": "class",
           "modifiers": [
-            "public"
+            "public",
+            "final"
           ],
           "annotations": [],
-          "javadoc_summary": "A publish-subscribe event bus that simplifies communication between components.",
+          "javadoc_summary": "Routes events to Subscriber instances and public methods annotated with Subscribe.",
           "thread_safety": "thread-safe",
           "nullability": "unspecified",
           "permitted_subtypes": [],
@@ -46,9 +47,13 @@
               "returns": "the default `EventBus` instance",
               "contract": [
                 "On a standard JVM its worker threads are daemon threads: they never keep the JVM alive, and deliveries still queued when the JVM exits may be abandoned.",
-                "A shutdown hook, installed when the first default worker is created, gives them up to 120 seconds to drain; no hook is installed if that happens while the JVM is already shutting down or while a security manager denies `RuntimePermission(\"shutdownHooks\")`.",
-                "When this library is shared by several applications (a container-level library, for example), give each application's bus its own executor through #create(String, Executor) and shut that executor down when the application stops.",
-                "Conversely, a JVM shutdown hook keeps this library's own class loader reachable until exit once the default executor has created a worker or a caller-supplied executor service has been registered; an application that bundles this library and must be unloadable should deliver only synchronously or, better, use a copy of this library loaded by a shared class loader."
+                "No hook is installed if that happens while the JVM is already shutting down or while a security manager denies `RuntimePermission(\"shutdownHooks\")`.",
+                "The pool and its shutdown hook avoid application-defined thread groups when a regular top-level group is accessible.",
+                "Callbacks should restore any thread state they change.",
+                "Applications requiring a particular thread context or lifecycle should supply their own executor through #create(String, Executor) and shut it down when the application stops.",
+                "When installed, a JVM shutdown hook keeps this library's class loader reachable until exit.",
+                "The bus attempts to install a hook on the first submission to the default executor and a separate hook when tracking a caller-supplied executor service.",
+                "An application that bundles this library and must be unloadable should deliver only synchronously or use a shared class loader for the library."
               ],
               "api_notes": [],
               "implementation_notes": [],
@@ -193,26 +198,22 @@
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the event type to search for",
+                  "javadoc": "the proposed runtime type of an event",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if `eventType` is null"
                 }
               ],
-              "javadoc_summary": "Returns the subscribers that have at least one handler with no effective event ID (neither from registration nor from its Subscribe annotation) that would receive an event whose runtime class is `eventType`.",
-              "returns": "a snapshot list of subscribers registered for the specified event type",
-              "contract": [
-                "A handler matches when its parameter type is `eventType` or a supertype of it; a `strictEventType` handler matches only its exact parameter type."
-              ],
+              "javadoc_summary": "Returns subscribers with at least one handler for the given type and no effective event ID.",
+              "returns": "a snapshot in unspecified order, with each subscriber instance included at most once",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "List<Object> subscribers = eventBus.subscribers(String.class);"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -229,32 +230,28 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID to match, or `null` or empty for subscribers without an event ID",
+                  "javadoc": "the ID to match, or null or empty for handlers without an ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the event type to search for",
+                  "javadoc": "the proposed runtime type of an event",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if `eventType` is null"
                 }
               ],
-              "javadoc_summary": "Returns the subscribers that have at least one handler whose effective event ID (the registration override, else the Subscribe annotation's) equals `eventId` and that would receive an event whose runtime class is `eventType`.",
-              "returns": "a snapshot list of subscribers registered for the specified event type and ID",
-              "contract": [
-                "Type matching follows #subscribers(Class): a handler matches when its parameter type is `eventType` or a supertype of it (exactly `eventType` for a `strictEventType` handler), a primitive `eventType` is treated as its wrapper class, and a lambda or method reference typed as `Subscriber<E>` itself matches every type."
-              ],
+              "javadoc_summary": "Returns subscribers whose handlers match the ID and accept the given type.",
+              "returns": "a snapshot in unspecified order, with each subscriber instance included at most once",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "List<Object> subscribers = eventBus.subscribers(\"textEvents\", String.class);"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -269,14 +266,12 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Returns all currently registered subscribers in this `EventBus`.",
-              "returns": "a snapshot list of all currently registered subscribers",
+              "javadoc_summary": "Returns a snapshot of all registered subscriber instances in unspecified order.",
+              "returns": "a list independent of subsequent registrations and removals",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "List<Object> allSubscribers = eventBus.allSubscribers();"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -291,17 +286,14 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Returns the number of subscribers currently registered with this `EventBus`.",
-              "returns": "the count of currently registered subscribers",
+              "javadoc_summary": "Counts distinct registered instances.",
+              "returns": "the number of registered subscribers",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "if (eventBus.countOfSubscribers() == 0) {\n     // no subscribers registered\n }"
-              ],
+              "examples": [],
               "see_also": [
-                "#allSubscribers()",
-                "#hasSubscribers(Class)"
+                "#allSubscribers()"
               ]
             },
             {
@@ -318,28 +310,67 @@
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the event class to test for (must not be `null`)",
+                  "javadoc": "the proposed runtime type of an event, with primitives treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if `eventType` is null"
                 }
               ],
-              "javadoc_summary": "Checks whether any registered subscriber has a handler that accepts events of the given type, regardless of event ID.",
-              "returns": "`true` if at least one registered subscriber accepts `eventType`",
-              "contract": [
-                "A subscriber matches when one of its handlers' parameter type (that of a @Subscribe method or of its Subscriber#on(Object) implementation) is compatible with `eventType`: for a normal subscriber the parameter type must be assignable from `eventType`; for a `strictEventType` subscriber the two types must be exactly equal."
+              "javadoc_summary": "Checks whether a handler on any event ID accepts the given type.",
+              "returns": "true if at least one handler accepts the type, regardless of ID",
+              "contract": [],
+              "api_notes": [],
+              "implementation_notes": [],
+              "examples": [],
+              "see_also": [
+                "#subscribers(String, Class)"
+              ]
+            },
+            {
+              "name": "hasSubscribers",
+              "kind": "instance",
+              "modifiers": [
+                "public"
               ],
+              "annotations": [],
+              "signature": "public boolean hasSubscribers(final String eventId, final Class<?> eventType) throws IllegalArgumentException",
+              "return_type": "boolean",
+              "type_params": [],
+              "params": [
+                {
+                  "name": "eventId",
+                  "type": "String",
+                  "javadoc": "the ID to match, or null or empty for handlers without an ID",
+                  "nullability": "unspecified"
+                },
+                {
+                  "name": "eventType",
+                  "type": "Class<?>",
+                  "javadoc": "the proposed runtime type of an event, with primitives treated as their wrappers",
+                  "nullability": "unspecified"
+                }
+              ],
+              "throws": [
+                {
+                  "type": "java.lang.IllegalArgumentException",
+                  "condition": "if `eventType` is null"
+                }
+              ],
+              "javadoc_summary": "Checks for a handler matching both the event ID and type.",
+              "returns": "true if a handler on this ID accepts the type",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "record OrderPlacedEvent(long orderId) {}\n // Skips building the event when no handler of any event ID accepts it. To test whether a post without an\n // event ID would reach anyone, use !eventBus.subscribers(OrderPlacedEvent.class).isEmpty() instead.\n if (eventBus.hasSubscribers(OrderPlacedEvent.class)) {\n     eventBus.post(new OrderPlacedEvent(42L));\n }"
+                "if (bus.hasSubscribers(\"orders\", OrderPlaced.class)) {\n     bus.post(\"orders\", new OrderPlaced(orderId));\n }"
               ],
               "see_also": [
-                "#countOfSubscribers()"
+                "#hasSubscribers(Class)",
+                "#subscribers(String, Class)"
               ]
             },
             {
@@ -349,7 +380,7 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus register(final Object subscriber) throws IllegalArgumentException, RuntimeException, IllegalStateException",
+              "signature": "public EventBus register(final Object subscriber)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
@@ -363,127 +394,26 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, if inherited `@Subscribe` declarations of a handler method conflict, or if no subscriber methods are found in the subscriber class."
-                },
-                {
-                  "type": "java.lang.RuntimeException",
-                  "condition": "if a `@Subscribe` method of the subscriber's class or a superclass is `static` (whatever its visibility), or if a `public` instance `@Subscribe` method of the class or any supertype does not declare exactly one parameter, or (java.lang.reflect.InaccessibleObjectException) if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library"
+                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types"
                 },
                 {
                   "type": "java.lang.IllegalStateException",
-                  "condition": "if the subscriber is identified as a lambda subscriber (an event ID is required for lambda subscribers)"
-                }
-              ],
-              "javadoc_summary": "Registers a subscriber to receive events.",
-              "returns": "this `EventBus` instance for method chaining",
-              "contract": [
-                "The subscriber must either implement the Subscriber interface or have methods annotated with Subscribe."
-              ],
-              "api_notes": [],
-              "implementation_notes": [],
-              "examples": [
-                "eventBus.register(new Subscriber<String>() {\n     @Override\n     public void on(String event) {\n         System.out.println(\"Received: \" + event);\n     }\n });"
-              ],
-              "see_also": []
-            },
-            {
-              "name": "register",
-              "kind": "instance",
-              "modifiers": [
-                "public"
-              ],
-              "annotations": [],
-              "signature": "public EventBus register(final Object subscriber, final String eventId) throws IllegalArgumentException, RuntimeException, IllegalStateException",
-              "return_type": "EventBus",
-              "type_params": [],
-              "params": [
-                {
-                  "name": "subscriber",
-                  "type": "Object",
-                  "javadoc": "the subscriber to register",
-                  "nullability": "unspecified"
-                },
-                {
-                  "name": "eventId",
-                  "type": "String",
-                  "javadoc": "the event ID override, or `null` or empty to keep each handler's annotation-level event ID; must be non-empty for lambda-based subscribers",
-                  "nullability": "unspecified"
-                }
-              ],
-              "throws": [
-                {
-                  "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, if inherited `@Subscribe` declarations of a handler method conflict, or if no subscriber methods are found in the subscriber class."
+                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object`, requiring a non-empty event ID"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a `@Subscribe` method of the subscriber's class or a superclass is `static` (whatever its visibility), or if a `public` instance `@Subscribe` method of the class or any supertype does not declare exactly one parameter, or (java.lang.reflect.InaccessibleObjectException) if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library"
-                },
-                {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if the subscriber is identified as a lambda subscriber and `eventId` is empty or `null`"
+                  "condition": "if a handler cannot be made accessible"
                 }
               ],
-              "javadoc_summary": "Registers a subscriber with an optional event ID override.",
-              "returns": "this `EventBus` instance for method chaining",
-              "contract": [
-                "When `eventId` is non-empty, every handler of the subscriber, including handlers whose Subscribe annotation declares a different event ID, receives only events posted with that ID.",
-                "When `eventId` is `null` or empty, each handler keeps its annotation-level event ID, or no ID if none is declared, as with #register(Object)."
-              ],
-              "api_notes": [],
-              "implementation_notes": [],
-              "examples": [
-                "eventBus.register(mySubscriber, \"userEvents\");\n // This subscriber will only receive events posted with \"userEvents\" ID"
-              ],
-              "see_also": []
-            },
-            {
-              "name": "register",
-              "kind": "instance",
-              "modifiers": [
-                "public"
-              ],
-              "annotations": [],
-              "signature": "public EventBus register(final Object subscriber, final ThreadMode threadMode) throws IllegalArgumentException, RuntimeException, IllegalStateException",
-              "return_type": "EventBus",
-              "type_params": [],
-              "params": [
-                {
-                  "name": "subscriber",
-                  "type": "Object",
-                  "javadoc": "the subscriber to register",
-                  "nullability": "unspecified"
-                },
-                {
-                  "name": "threadMode",
-                  "type": "ThreadMode",
-                  "javadoc": "the thread mode override for event delivery, or `null` to use the thread mode declared in each subscriber method's Subscribe annotation",
-                  "nullability": "unspecified"
-                }
-              ],
-              "throws": [
-                {
-                  "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, if `threadMode` is not supported, if inherited `@Subscribe` declarations of a handler method conflict, or if no subscriber methods are found in the subscriber class."
-                },
-                {
-                  "type": "java.lang.RuntimeException",
-                  "condition": "if a `@Subscribe` method of the subscriber's class or a superclass is `static` (whatever its visibility), or if a `public` instance `@Subscribe` method of the class or any supertype does not declare exactly one parameter, or (java.lang.reflect.InaccessibleObjectException) if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library"
-                },
-                {
-                  "type": "java.lang.IllegalStateException",
-                  "condition": "if the subscriber is identified as a lambda subscriber (an event ID is required for lambda subscribers)"
-                }
-              ],
-              "javadoc_summary": "Registers a subscriber with a specific thread mode.",
-              "returns": "this `EventBus` instance for method chaining",
+              "javadoc_summary": "Registers a Subscriber or an object with public, single-argument Subscribe instance methods.",
+              "returns": "this bus",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "eventBus.register(mySubscriber, ThreadMode.THREAD_POOL_EXECUTOR);\n // Events will be delivered on a background thread"
-              ],
-              "see_also": []
+              "examples": [],
+              "see_also": [
+                "#register(Object, String, ThreadMode)"
+              ]
             },
             {
               "name": "register",
@@ -492,7 +422,7 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus register(final Object subscriber, final String eventId, final ThreadMode threadMode) throws IllegalArgumentException, RuntimeException, IllegalStateException",
+              "signature": "public EventBus register(final Object subscriber, final String eventId)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
@@ -505,43 +435,139 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID override; must be non-empty for lambda-based subscribers; `null` or empty preserves each handler's annotation-level event ID (or no ID if none is declared)",
-                  "nullability": "unspecified"
-                },
-                {
-                  "name": "threadMode",
-                  "type": "ThreadMode",
-                  "javadoc": "the thread mode override for event delivery, or `null` to use the thread mode declared in each subscriber method's Subscribe annotation",
+                  "javadoc": "the override, or `null` or empty to keep each handler's ID",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, if `threadMode` is not supported, if inherited `@Subscribe` declarations of a handler method conflict, or if no subscriber methods are found in the subscriber class."
-                },
-                {
-                  "type": "java.lang.RuntimeException",
-                  "condition": "if a `@Subscribe` method of the subscriber's class or a superclass is `static` (whatever its visibility), or if a `public` instance `@Subscribe` method of the class or any supertype does not declare exactly one parameter, or (java.lang.reflect.InaccessibleObjectException) if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library"
+                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types"
                 },
                 {
                   "type": "java.lang.IllegalStateException",
-                  "condition": "if the subscriber is identified as a lambda subscriber and `eventId` is empty or `null`"
+                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                },
+                {
+                  "type": "java.lang.RuntimeException",
+                  "condition": "if a handler cannot be made accessible"
                 }
               ],
-              "javadoc_summary": "Registers a subscriber with both event ID and thread mode specifications.",
-              "returns": "this `EventBus` instance for method chaining",
+              "javadoc_summary": "Registers all handlers with an optional event ID override, preserving their thread modes.",
+              "returns": "this bus",
+              "contract": [],
+              "api_notes": [],
+              "implementation_notes": [],
+              "examples": [],
+              "see_also": [
+                "#register(Object, String, ThreadMode)"
+              ]
+            },
+            {
+              "name": "register",
+              "kind": "instance",
+              "modifiers": [
+                "public"
+              ],
+              "annotations": [],
+              "signature": "public EventBus register(final Object subscriber, final ThreadMode threadMode)",
+              "return_type": "EventBus",
+              "type_params": [],
+              "params": [
+                {
+                  "name": "subscriber",
+                  "type": "Object",
+                  "javadoc": "the subscriber to register",
+                  "nullability": "unspecified"
+                },
+                {
+                  "name": "threadMode",
+                  "type": "ThreadMode",
+                  "javadoc": "the override, or `null` to keep each handler's mode",
+                  "nullability": "unspecified"
+                }
+              ],
+              "throws": [
+                {
+                  "type": "java.lang.IllegalArgumentException",
+                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types, or the thread mode is unsupported"
+                },
+                {
+                  "type": "java.lang.IllegalStateException",
+                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object`, requiring a non-empty event ID"
+                },
+                {
+                  "type": "java.lang.RuntimeException",
+                  "condition": "if a handler cannot be made accessible"
+                }
+              ],
+              "javadoc_summary": "Registers all handlers with an optional thread mode override, preserving their event IDs.",
+              "returns": "this bus",
+              "contract": [],
+              "api_notes": [],
+              "implementation_notes": [],
+              "examples": [],
+              "see_also": [
+                "#register(Object, String, ThreadMode)"
+              ]
+            },
+            {
+              "name": "register",
+              "kind": "instance",
+              "modifiers": [
+                "public"
+              ],
+              "annotations": [],
+              "signature": "public EventBus register(final Object subscriber, final String eventId, final ThreadMode threadMode)",
+              "return_type": "EventBus",
+              "type_params": [],
+              "params": [
+                {
+                  "name": "subscriber",
+                  "type": "Object",
+                  "javadoc": "the subscriber to register",
+                  "nullability": "unspecified"
+                },
+                {
+                  "name": "eventId",
+                  "type": "String",
+                  "javadoc": "the override, or `null` or empty to keep each handler's ID",
+                  "nullability": "unspecified"
+                },
+                {
+                  "name": "threadMode",
+                  "type": "ThreadMode",
+                  "javadoc": "the override, or `null` to keep each handler's mode",
+                  "nullability": "unspecified"
+                }
+              ],
+              "throws": [
+                {
+                  "type": "java.lang.IllegalArgumentException",
+                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types, or the thread mode is unsupported"
+                },
+                {
+                  "type": "java.lang.IllegalStateException",
+                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                },
+                {
+                  "type": "java.lang.RuntimeException",
+                  "condition": "if a handler cannot be made accessible"
+                }
+              ],
+              "javadoc_summary": "Registers an object by identity.",
+              "returns": "this bus",
               "contract": [
-                "If the subscriber has sticky event handling enabled, it will immediately receive any matching sticky events; delivery of those sticky events respects each handler's effective ThreadMode (the registration override if given, otherwise the annotation's), so a `THREAD_POOL_EXECUTOR` sticky delivery is handed to this bus's executor: with the default executor it runs on a background thread, but a caller-supplied direct executor (such as `Runnable::run`) runs it on the registering thread before `register` returns.",
-                "A sticky event removed while this call is replaying is skipped if its turn has not yet come, but one already being replayed is still delivered.",
-                "Likewise, the replay stops once the subscriber is unregistered or registered again (the new registration replays for itself), even when its own handler does so."
+                "Removing an event or moving it to another ID before its turn skips that replay even if the same object is posted again."
               ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
                 "eventBus.register(mySubscriber, \"userEvents\", ThreadMode.THREAD_POOL_EXECUTOR);"
               ],
-              "see_also": []
+              "see_also": [
+                "#register(Object)"
+              ]
             },
             {
               "name": "register",
@@ -550,46 +576,48 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus register(final Subscriber<?> subscriber, final String eventId) throws IllegalArgumentException, RuntimeException, IllegalStateException",
+              "signature": "public EventBus register(final Subscriber<?> subscriber, final String eventId)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
                 {
                   "name": "subscriber",
                   "type": "Subscriber<?>",
-                  "javadoc": "the `Subscriber` implementation to register",
+                  "javadoc": "the subscriber to register",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID to filter events; must be non-empty when the subscriber is identified as a lambda subscriber",
+                  "javadoc": "the override, or `null` or empty to keep each handler's ID",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, if inherited `@Subscribe` declarations of a handler method conflict, or if no subscriber methods are found."
-                },
-                {
-                  "type": "java.lang.RuntimeException",
-                  "condition": "if a `@Subscribe` method of the subscriber's class or a superclass is `static` (whatever its visibility), or if a `public` instance `@Subscribe` method of the class or any supertype does not declare exactly one parameter, or (java.lang.reflect.InaccessibleObjectException) if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library"
+                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types"
                 },
                 {
                   "type": "java.lang.IllegalStateException",
-                  "condition": "if the subscriber is identified as a lambda subscriber and `eventId` is empty or `null`"
+                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                },
+                {
+                  "type": "java.lang.RuntimeException",
+                  "condition": "if a handler cannot be made accessible"
                 }
               ],
-              "javadoc_summary": "Registers a Subscriber interface implementation with a specific event ID.",
-              "returns": "this `EventBus` instance for method chaining",
+              "javadoc_summary": "Registers a functional subscriber with an optional event ID override.",
+              "returns": "this bus",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "eventBus.register((Subscriber<String>) event -> {\n     System.out.println(\"Lambda received: \" + event);\n }, \"stringEvents\");"
+                "Subscriber<String> listener = System.out::println;\n eventBus.register(listener, \"messages\");"
               ],
-              "see_also": []
+              "see_also": [
+                "#register(Object, String, ThreadMode)"
+              ]
             },
             {
               "name": "register",
@@ -598,52 +626,52 @@
                 "public"
               ],
               "annotations": [],
-              "signature": "public EventBus register(final Subscriber<?> subscriber, final String eventId, final ThreadMode threadMode) throws IllegalArgumentException, RuntimeException, IllegalStateException",
+              "signature": "public EventBus register(final Subscriber<?> subscriber, final String eventId, final ThreadMode threadMode)",
               "return_type": "EventBus",
               "type_params": [],
               "params": [
                 {
                   "name": "subscriber",
                   "type": "Subscriber<?>",
-                  "javadoc": "the `Subscriber` implementation to register",
+                  "javadoc": "the subscriber to register",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID to filter events; must be non-empty when the subscriber is identified as a lambda subscriber",
+                  "javadoc": "the override, or `null` or empty to keep each handler's ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "threadMode",
                   "type": "ThreadMode",
-                  "javadoc": "the thread mode override for event delivery, or `null` to use the thread mode declared in each subscriber method's Subscribe annotation",
+                  "javadoc": "the override, or `null` to keep each handler's mode",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, if `threadMode` is not supported, if inherited `@Subscribe` declarations of a handler method conflict, or if no subscriber methods are found."
-                },
-                {
-                  "type": "java.lang.RuntimeException",
-                  "condition": "if a `@Subscribe` method of the subscriber's class or a superclass is `static` (whatever its visibility), or if a `public` instance `@Subscribe` method of the class or any supertype does not declare exactly one parameter, or (java.lang.reflect.InaccessibleObjectException) if a handler method cannot be made accessible, for example one in a non-public class whose package is in a named module not opened to this library"
+                  "condition": "if the subscriber is null, has no handlers, has an invalid Subscribe declaration or inherits conflicting handler settings or event types, or the thread mode is unsupported"
                 },
                 {
                   "type": "java.lang.IllegalStateException",
-                  "condition": "if the subscriber is identified as a lambda subscriber and `eventId` is empty or `null`"
+                  "condition": "if an unannotated Subscriber#on(Object) resolves to `Object` and the ID is null or empty"
+                },
+                {
+                  "type": "java.lang.RuntimeException",
+                  "condition": "if a handler cannot be made accessible"
                 }
               ],
-              "javadoc_summary": "Registers a Subscriber interface implementation with both event ID and thread mode.",
-              "returns": "this `EventBus` instance for method chaining",
+              "javadoc_summary": "Registers a functional subscriber with optional event ID and thread mode overrides.",
+              "returns": "this bus",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "eventBus.register((Subscriber<User>) user -> {\n     // Process user on background thread\n     processUser(user);\n }, \"userUpdates\", ThreadMode.THREAD_POOL_EXECUTOR);"
-              ],
-              "see_also": []
+              "examples": [],
+              "see_also": [
+                "#register(Object, String, ThreadMode)"
+              ]
             },
             {
               "name": "unregister",
@@ -659,22 +687,17 @@
                 {
                   "name": "subscriber",
                   "type": "Object",
-                  "javadoc": "the subscriber to unregister",
+                  "javadoc": "the instance originally passed to `register`",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [],
-              "javadoc_summary": "Unregisters a previously registered subscriber.",
-              "returns": "this `EventBus` instance for method chaining",
-              "contract": [
-                "This method should be called when a subscriber is no longer needed to prevent memory leaks.",
-                "If the subscriber was not previously registered, this method does nothing."
-              ],
+              "javadoc_summary": "Removes every handler belonging to this exact subscriber instance.",
+              "returns": "this bus",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "eventBus.unregister(mySubscriber);\n // Future posts will not select mySubscriber; deliveries already queued may still run."
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -698,17 +721,15 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `event` is `null`."
+                  "condition": "if the event is null"
                 }
               ],
-              "javadoc_summary": "Posts an event to subscribers that have no event ID filter.",
-              "returns": "this `EventBus` instance for method chaining",
+              "javadoc_summary": "Posts to handlers without an event ID.",
+              "returns": "this bus",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "eventBus.post(\"Hello World\");\n eventBus.post(new UserLoginEvent(userId));"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -725,7 +746,7 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID for filtering subscribers, or `null` (or empty) to deliver to subscribers without a specific event ID",
+                  "javadoc": "the ID to match, or null or empty for handlers without an ID",
                   "nullability": "unspecified"
                 },
                 {
@@ -738,21 +759,18 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `event` is `null`."
+                  "condition": "if the event is null"
                 }
               ],
-              "javadoc_summary": "Posts an event with an optional event ID.",
-              "returns": "this `EventBus` instance for method chaining",
+              "javadoc_summary": "Posts the same event object to matching handlers in unspecified order.",
+              "returns": "this bus, regardless of the number of matches",
               "contract": [
-                "When `eventId` is non-`null` and non-empty, the event is delivered only to handlers whose effective event ID equals it: handlers of subscribers registered with that event ID, and handlers whose Subscribe#eventId() specifies it when their subscriber was registered without an event ID (a registration-time event ID replaces the annotation's).",
-                "The handler must also accept the event's runtime type (exactly, for a `strictEventType` handler).",
-                "When `eventId` is `null` or empty, the event is delivered to all subscribers that have no event ID filter (equivalent to calling #post(Object))."
+                "If an executor queues a task and then throws before delivery begins, a handler using throttling or deduplication releases its pending attempt and skips the late task.",
+                "A handler with neither filter can still run if the executor later executes the task."
               ],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "eventBus.post(\"userEvents\", new UserLoginEvent(userId));\n // Only subscribers associated with \"userEvents\" will receive this"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -769,24 +787,24 @@
                 {
                   "name": "event",
                   "type": "Object",
-                  "javadoc": "the sticky event to post",
+                  "javadoc": "the event to post and retain",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `event` is `null`."
+                  "condition": "if the event is null"
                 }
               ],
-              "javadoc_summary": "Posts a sticky event without an event ID.",
-              "returns": "this `EventBus` instance for method chaining",
-              "contract": [],
+              "javadoc_summary": "Posts and retains an event without an ID.",
+              "returns": "this bus",
+              "contract": [
+                "If this instance was previously retained under an ID, future replays use the unqualified channel."
+              ],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "eventBus.postSticky(new AppConfiguration());\n // Later registered subscribers with sticky=true will receive this event"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -803,31 +821,29 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID to associate with the sticky event, or `null` (or empty) to retain it without a specific event ID",
+                  "javadoc": "the ID to associate with this instance, or null or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "event",
                   "type": "Object",
-                  "javadoc": "the sticky event to post",
+                  "javadoc": "the event to post and retain",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `event` is `null`."
+                  "condition": "if the event is null"
                 }
               ],
-              "javadoc_summary": "Posts a sticky event with a specific event ID.",
-              "returns": "this `EventBus` instance for method chaining",
-              "contract": [
-                "When several retained sticky events match a newly registering sticky subscriber, the order in which they are replayed to it is unspecified."
-              ],
+              "javadoc_summary": "Retains the original event and posts it to all matching handlers, including handlers that do not request replay.",
+              "returns": "this bus",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "Configuration config = new Configuration();\n eventBus.postSticky(\"appConfig\", config);\n // Future subscribers for \"appConfig\" with sticky=true will receive this"
+                "Configuration config = new Configuration();\n bus.postSticky(\"config\", config);\n bus.register(listener);\n bus.removeStickyEvent(\"config\", config);"
               ],
               "see_also": []
             },
@@ -845,19 +861,17 @@
                 {
                   "name": "event",
                   "type": "Object",
-                  "javadoc": "the sticky event to remove",
+                  "javadoc": "the original event instance",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [],
-              "javadoc_summary": "Removes `event` if that exact instance (`==`, not `equals()`) is currently retained without an event ID; subscribers that register after this call returns will no longer receive it (a replay already handing it to a subscriber may still complete).",
-              "returns": "`true` if the event was removed, `false` otherwise",
+              "javadoc_summary": "Removes this instance if retained without an ID.",
+              "returns": "true if the event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "Configuration config = getConfiguration();\n boolean removed = eventBus.removeStickyEvent(config);"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -874,25 +888,23 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID the sticky event was posted with, or `null` or empty for no event ID",
+                  "javadoc": "the ID to match, or null or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "event",
                   "type": "Object",
-                  "javadoc": "the sticky event to remove",
+                  "javadoc": "the original event instance",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [],
-              "javadoc_summary": "Removes `event` if that exact instance (`==`, not `equals()`) is currently retained under `eventId` (`null` or empty meaning no event ID).",
-              "returns": "`true` if the event was removed, `false` otherwise",
+              "javadoc_summary": "Removes an event only if the same instance is retained under the given ID.",
+              "returns": "true if the event was removed, or false for null or an absent event",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "Configuration config = getConfiguration();\n boolean removed = eventBus.removeStickyEvent(\"appConfig\", config);"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -909,24 +921,22 @@
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the type, or a supertype, of the sticky events to remove; a primitive class matches its wrapper type",
+                  "javadoc": "the type or supertype to remove, with primitives treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if the type is null"
                 }
               ],
-              "javadoc_summary": "Removes every sticky event retained without an event ID whose runtime class is `eventType` or a subtype of it, matching #stickyEvents(Class).",
-              "returns": "`true` if one or more events were removed, `false` otherwise",
+              "javadoc_summary": "Removes all retained events without an ID that match #stickyEvents(Class).",
+              "returns": "true if any event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "boolean removed = eventBus.removeStickyEvents(UserSession.class);\n // All UserSession (and UserSession subclass) sticky events with no event ID are removed"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -943,30 +953,28 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID to match, or `null` or empty for events retained without an event ID",
+                  "javadoc": "the ID to match, or null or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<?>",
-                  "javadoc": "the type, or a supertype, of the sticky events to remove; a primitive class matches its wrapper type",
+                  "javadoc": "the type or supertype to remove, with primitives treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if the type is null"
                 }
               ],
-              "javadoc_summary": "Removes every sticky event retained under `eventId` whose runtime class is `eventType` or a subtype of it, matching #stickyEvents(String, Class); `Object.class` removes every sticky event retained under that ID.",
-              "returns": "`true` if one or more events were removed, `false` otherwise",
+              "javadoc_summary": "Removes all retained events matching #stickyEvents(String, Class).",
+              "returns": "true if any event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "boolean removed = eventBus.removeStickyEvents(\"userSessions\", UserSession.class);\n // All UserSession (and UserSession subclass) sticky events with the \"userSessions\" ID are removed"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -981,14 +989,12 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Removes all sticky events from this `EventBus`.",
-              "returns": "`true` if one or more sticky events were removed, `false` if there were no sticky events to remove. The return type mirrors #removeStickyEvent(Object) and #removeStickyEvents(Class) for family consistency.",
+              "javadoc_summary": "Clears all retained events across every ID.",
+              "returns": "true if any event was removed",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "boolean removed = eventBus.removeAllStickyEvents();\n // All sticky events are cleared"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -1012,24 +1018,22 @@
                 {
                   "name": "eventType",
                   "type": "Class<T>",
-                  "javadoc": "the class type to search for; a primitive class matches its wrapper type",
+                  "javadoc": "the type to match, with primitives treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if the type is null"
                 }
               ],
-              "javadoc_summary": "Returns all sticky events of a specific type that were posted without an event ID.",
-              "returns": "a list, in unspecified order, of sticky events that can be assigned to the specified type",
+              "javadoc_summary": "Returns retained events of the given type or its subtypes without an ID.",
+              "returns": "a snapshot of the original instances in unspecified order",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "List<Configuration> configs = eventBus.stickyEvents(Configuration.class);\n for (Configuration config : configs) {\n     processConfig(config);\n }"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -1053,30 +1057,28 @@
                 {
                   "name": "eventId",
                   "type": "String",
-                  "javadoc": "the event ID to match, or `null` or empty for events retained without an event ID",
+                  "javadoc": "the ID to match, or null or empty for no ID",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "eventType",
                   "type": "Class<T>",
-                  "javadoc": "the class type to search for; a primitive class matches its wrapper type",
+                  "javadoc": "the type to match, with primitives treated as their wrappers",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `eventType` is `null`."
+                  "condition": "if the type is null"
                 }
               ],
-              "javadoc_summary": "Returns all sticky events of a specific type that were posted with the specified event ID.",
-              "returns": "a list, in unspecified order, of sticky events matching both the type and event ID",
+              "javadoc_summary": "Returns retained events matching the ID and assignable to the given type.",
+              "returns": "a snapshot of the original instances in unspecified order",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "List<Configuration> userConfigs = eventBus.stickyEvents(\"userConfig\", Configuration.class);"
-              ],
+              "examples": [],
               "see_also": []
             }
           ],
@@ -1093,7 +1095,7 @@
             "abstract"
           ],
           "annotations": [],
-          "javadoc_summary": "Marks a method as an event subscriber in the EventBus system.",
+          "javadoc_summary": "Marks a public instance method as an EventBus handler.",
           "thread_safety": "unspecified",
           "nullability": "unspecified",
           "permitted_subtypes": [],
@@ -1114,15 +1116,15 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Specifies the thread mode for event delivery.",
-              "returns": "the thread mode for event delivery",
+              "javadoc_summary": "Selects where the handler runs.",
+              "returns": "the delivery mode",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "@Subscribe(threadMode = ThreadMode.THREAD_POOL_EXECUTOR)\n public void onHeavyEvent(DataEvent event) {\n     // Runs on the bus executor (a background thread with the default executor)\n     performExpensiveOperation(event.getData());\n }"
-              ],
-              "see_also": []
+              "examples": [],
+              "see_also": [
+                "EventBus#create(String, java.util.concurrent.Executor)"
+              ]
             },
             {
               "name": "strictEventType",
@@ -1137,17 +1139,12 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Controls whether the subscriber accepts only exact event type matches or includes subtypes.",
-              "returns": "`true` to accept only exact type matches, `false` to accept subtypes",
-              "contract": [
-                "When set to `true`, only events of the exact parameter type will be delivered.",
-                "When `false` (default), events of the parameter type and all its subtypes will be delivered."
-              ],
+              "javadoc_summary": "Requires the event's runtime class to equal the resolved parameter type.",
+              "returns": "`true` for exact class matching",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "// With strictEventType = false (default)\n @Subscribe\n public void onAnimal(Animal event) {\n     // Receives Animal, Dog, Cat, etc.\n }\n\n // With strictEventType = true\n @Subscribe(strictEventType = true)\n public void onAnimalOnly(Animal event) {\n     // Receives only Animal, not Dog or Cat\n }"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -1163,19 +1160,15 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Indicates whether this subscriber should receive previously posted sticky events upon registration.",
-              "returns": "`true` to receive sticky events upon registration",
-              "contract": [
-                "When `true`, every retained sticky event matching this subscriber's type and effective event ID is dispatched to this subscriber during registration, in its thread mode.",
-                "Replayed events pass through the same #intervalMillis() and #deduplicate() filters as posted events, so when either is enabled some matching retained events may be suppressed.",
-                "When several retained sticky events match, the order in which they are replayed is unspecified."
-              ],
+              "javadoc_summary": "Requests replay of retained events matching this handler's type and effective event ID when the subscriber registers.",
+              "returns": "`true` to replay retained events on registration",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "class ConfigHandler {\n     @Subscribe(sticky = true)\n     public void onConfig(AppConfig config) {\n         // This will be called immediately with the sticky config\n         applyConfiguration(config);\n     }\n }\n\n // Post a sticky configuration, then register the annotated subscriber.\n eventBus.postSticky(new AppConfig(\"production\"));\n eventBus.register(new ConfigHandler());"
-              ],
-              "see_also": []
+              "examples": [],
+              "see_also": [
+                "EventBus#removeStickyEvent(String, Object)"
+              ]
             },
             {
               "name": "eventId",
@@ -1190,17 +1183,15 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Specifies an event ID to filter incoming events.",
-              "returns": "the event ID to filter on, or an empty string to match events posted without an event ID",
-              "contract": [
-                "If empty (default) and no registration-level event ID is supplied, the subscriber receives only events posted without an event ID, matched by type."
-              ],
+              "javadoc_summary": "Selects events posted with this exact, case-sensitive ID.",
+              "returns": "the event ID, or the empty string for unqualified posts",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "@Subscribe(eventId = \"userUpdates\")\n public void onUserUpdate(User user) {\n     // Only receives User events posted with \"userUpdates\" ID\n }\n\n @Subscribe(eventId = \"adminUpdates\")\n public void onAdminUpdate(User user) {\n     // Only receives User events posted with \"adminUpdates\" ID\n }"
-              ],
-              "see_also": []
+              "examples": [],
+              "see_also": [
+                "EventBus#hasSubscribers(String, Class)"
+              ]
             },
             {
               "name": "intervalMillis",
@@ -1215,17 +1206,14 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Specifies the minimum time interval (in milliseconds) between accepted delivery attempts.",
-              "returns": "the minimum interval between accepted attempts in milliseconds; any value `<= 0` disables throttling",
+              "javadoc_summary": "Sets the minimum elapsed time between accepted attempts for this handler.",
+              "returns": "the interval in milliseconds, with zero or a negative value disabling throttling",
               "contract": [
-                "Accepted callbacks may overlap if a callback runs longer than the interval; a failed callback still counts as an attempt, while a submission for which `Executor.execute` throws (for example a `RejectedExecutionException` under the default `AbortPolicy`) does not, because it was never delivered - unless its task had already begun the callback by the time the bus handled that failure.",
-                "Any value `<= 0` is likewise treated as \"no throttling\": the `EventBus` delivery guard only throttles when the interval is strictly positive, so a negative interval has the same effect as `0`."
+                "Timing starts when the bus accepts the event, regardless of when the callback starts or finishes."
               ],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "@Subscribe(intervalMillis = 1000)  // keeps at most one event per second\n public void onSensorData(SensorEvent event) {\n     updateDisplay(event.getValue());\n }\n\n @Subscribe(intervalMillis = 5000)  // keeps at most one event per 5 seconds\n public void onLocationUpdate(Location location) {\n     saveLocationToServer(location);\n }"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -1241,17 +1229,16 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Controls whether duplicate consecutive events should be ignored.",
-              "returns": "`true` to ignore duplicate consecutive events",
+              "javadoc_summary": "Suppresses events equal to this handler's most recently accepted event.",
+              "returns": "`true` to suppress consecutive duplicates",
               "contract": [
-                "When `true`, an event equal to the event of this subscriber's most recently accepted delivery attempt is ignored.",
-                "If the posted event's `equals()` throws, that event is not delivered to this handler and the previous event is kept, so later events are still compared against it."
+                "For example, given `A, A, B, A`, the handler accepts `A, B, A` if throttling is disabled.",
+                "The comparison runs outside the handler lock and can repeat if a concurrent or reentrant post changes the previous event.",
+                "If the comparison throws an exception, the bus logs it and skips this handler without recording the incoming event."
               ],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "@Subscribe(deduplicate = true)\n public void onTemperature(Temperature temp) {\n     // If temperature hasn't changed, event is ignored\n     updateThermostat(temp.getValue());\n }\n\n @Subscribe(deduplicate = true)\n public void onConfigChange(Config config) {\n     // Only processes when configuration actually changes\n     applyNewConfiguration(config);\n }"
-              ],
+              "examples": [],
               "see_also": []
             }
           ],
@@ -1268,7 +1255,7 @@
             "abstract"
           ],
           "annotations": [],
-          "javadoc_summary": "A functional interface for implementing event subscribers in the EventBus system.",
+          "javadoc_summary": "Receives matching events through a single callback.",
           "thread_safety": "unspecified",
           "nullability": "unspecified",
           "permitted_subtypes": [],
@@ -1298,15 +1285,13 @@
                 {
                   "name": "event",
                   "type": "E",
-                  "javadoc": "the event instance posted to the `EventBus`; never `null` when the `EventBus` invokes this method, because the bus rejects `null` events (direct callers are not bound by that guarantee)",
+                  "javadoc": "the event, always non-null when delivered by the bus",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [],
-              "javadoc_summary": "Called when a matching event is posted to the EventBus; see the class description for how `E` is matched (a lambda typed as `Subscriber<E>` itself receives every event posted with its event ID, whatever its type).",
-              "contract": [
-                "Implementations should handle the event and should avoid throwing unchecked exceptions."
-              ],
+              "javadoc_summary": "Handles an event selected by the bus.",
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],

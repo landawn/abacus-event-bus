@@ -222,7 +222,7 @@ public class EventBusReservationTest extends TestBase {
         committed.setAccessible(true);
         rejected.setAccessible(true);
 
-        for (final String name : List.of("INTERVAL", "DUPLICATE", "UNFILTERED")) {
+        for (final String name : List.of("INTERVAL", "DUPLICATE", "UNFILTERED", "SYNCHRONOUS")) {
             final java.lang.reflect.Field field = reservationClass.getDeclaredField(name);
             field.setAccessible(true);
             final Object reservation = field.get(null);
@@ -343,6 +343,33 @@ public class EventBusReservationTest extends TestBase {
         release.invoke(identifier, pending);
         assertNull(current.get(identifier));
         assertNull(identifier.previousEvent);
+    }
+
+    @ParameterizedTest(name = "commitImmediately={0}")
+    @ValueSource(booleans = { false, true })
+    void commit_whenOlderSubmissionsAreStillPending_detachesAllObsoleteHistory(boolean commitImmediately) throws Exception {
+        EventBus.SubIdentifier identifier = asyncIdentifier(new DeduplicatedHandler());
+        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
+        reserve.setAccessible(true);
+        Class<?> type = reserve.getReturnType();
+        Method commit = EventBus.SubIdentifier.class.getDeclaredMethod("commit", type);
+        Method release = EventBus.SubIdentifier.class.getDeclaredMethod("release", type);
+        java.lang.reflect.Field previous = type.getDeclaredField("previous");
+        previous.setAccessible(true);
+
+        Object oldest = reserve.invoke(identifier, "oldest", false);
+        Object pending = reserve.invoke(identifier, "pending", false);
+        assertSame(oldest, previous.get(pending));
+        Object latest = reserve.invoke(identifier, "latest", commitImmediately);
+        if (!commitImmediately) {
+            commit.invoke(identifier, latest);
+        }
+        release.invoke(identifier, oldest);
+
+        // The executor may keep the middle submission alive after the older one has failed.
+        assertNull(previous.get(pending), "A pending task must not retain a rejected event behind a newer commit");
+        assertTrue((boolean) commit.invoke(identifier, pending), "The pending task may still run");
+        assertEquals("latest", identifier.previousEvent);
     }
 
     @Test

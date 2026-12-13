@@ -33,6 +33,29 @@ public class SubscriberTest extends TestBase {
         assertEquals(1, Arrays.stream(Subscriber.class.getDeclaredMethods()).filter(m -> Modifier.isAbstract(m.getModifiers())).count());
     }
 
+    @Test
+    void register_whenMethodReferenceTargetsAnnotatedSubinterface_replaysAndFiltersByDeclaredType() {
+        EventBus bus = EventBus.create();
+        List<String> received = new ArrayList<>();
+        StatusListener listener = received::add;
+
+        bus.postSticky("ready");
+        bus.register(listener);
+        assertEquals(List.of(listener), bus.subscribers(String.class));
+        assertTrue(bus.subscribers(Integer.class).isEmpty());
+        bus.post("busy");
+        bus.unregister(listener);
+        bus.post("done");
+
+        assertEquals(List.of("ready", "busy"), received);
+    }
+
+    private interface StatusListener extends Subscriber<String> {
+        @Override
+        @Subscribe(sticky = true)
+        void on(String status);
+    }
+
     @ParameterizedTest(name = "implementation={0}")
     @MethodSource("implementations")
     void on_whenInvokedDirectly_forwardsEveryValueIncludingNull(String name, Function<List<String>, Subscriber<String>> factory) {

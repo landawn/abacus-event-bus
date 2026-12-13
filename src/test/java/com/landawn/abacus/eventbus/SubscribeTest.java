@@ -6,6 +6,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.annotation.Documented;
 import java.lang.annotation.ElementType;
 import java.lang.annotation.Retention;
 import java.lang.annotation.RetentionPolicy;
@@ -46,6 +47,11 @@ public class SubscribeTest extends TestBase {
         assertTrue(annotation.strictEventType());
         assertEquals(5000, annotation.intervalMillis());
         assertTrue(annotation.deduplicate());
+    }
+
+    @Test
+    void annotation_whenGeneratingJavadoc_exposesHandlerSettings() {
+        assertTrue(Subscribe.class.isAnnotationPresent(Documented.class));
     }
 
     @Test

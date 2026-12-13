@@ -22,16 +22,21 @@ different contracts.
 | `EventBusFilteringTest` | Synchronous deduplication and interval behavior |
 | `EventBusStickyTest` | Sticky replay, event identity, retained channels, queries, and removal |
 | `EventBusAsyncDispatchTest` | Public asynchronous posting, filtering before execution, sticky delivery, unregistration, and failure recovery |
-| `EventBusReservationTest` | Protected dispatch, reservation commit/release, failure history, throwable identity, and deterministic completion races |
-| `EventBusExecutorContractTest` | Executor selection, thread modes, worker properties, shutdown hooks, and executor lifetime |
+| `EventBusDispatchRegressionTest` | Reentrant and concurrent equality checks during submission rollback |
+| `EventBusDeliveryTest` | Diagnostic error isolation, reentrant deduplication, primitive arrays and void queries |
+| `EventBusReservationTest` | Package-private dispatch, reservation commit/release, failure history, throwable identity, and deterministic completion races |
+| `EventBusExecutorContractTest` | Executor selection, thread modes, worker properties and permissions under a security manager, shutdown hooks, and executor lifetime |
+| `EventBusWorkerIsolationTest` | Worker access-control context, application-defined thread groups, and nested virtual-thread groups |
 | `EventBusConcurrencyTest` | Concurrent registration, sticky delivery, reentrancy, deduplication, and deadlock regressions |
 | `EventBusLookupCacheTest` | Cache invalidation, event-ID retention, and concurrent delivery |
 | `EventBusGenericTest` | Subscriber discovery, inherited annotations, generic resolution, and overloads |
-| `EventBusClassLoaderTest` | Subscriber and event class-loader retention |
+| `EventBusDiscoveryRegressionTest` | Compiler bridges, visibility, raw superclasses, generic method bounds and overloads, conflicting event types, and dependent wildcard bounds |
+| `EventBusReflectionTest` | Proxy bridges and unannotated targets, interface order, shared erased methods, bounded type variables, raw and parameterized callbacks, raw superinterfaces, annotation conflicts, generic overloads, and missing optional generic element types |
+| `EventBusClassLoaderTest` | Subscriber and event class-loader retention and optional types in unrelated overloads |
 | `EventBusSubIdentifierTest` | Metadata identity and synthetic interval boundaries |
 | `EventBusDiagnosticsTest` | Logging failures, diagnostic formatting, and failure isolation |
-| `SubscribeTest` | Annotation defaults, configured values, retention, and target |
-| `SubscriberTest` | Generic callback contract and direct invocation through supported implementation forms |
+| `SubscribeTest` | Annotation defaults, configured values, Javadoc visibility, retention, and target |
+| `SubscriberTest` | Generic callback contract, direct invocation, and typed method references with replay |
 
 ## Organization and assertions
 
@@ -83,30 +88,25 @@ This keeps shutdown coverage independent of GC timing and agent-hook ordering.
 
 ## Coverage
 
-JaCoCo 0.8.15, from `mvn clean test jacoco:report`. The 2026-11-01 run on Java 25
-(255 passing test invocations, abacus-common 8.3.2) is the current total. A JDK 21
-child covers the security-manager thread-group branches, because JDK 24 and later
-cannot install a security manager. No production code was deleted and no packages
-were excluded to raise the percentage.
+Run `mvn clean test jacoco:report` and open `target/site/jacoco/index.html`.
+On 2026-12-12, JDK 21 and JDK 25 each passed all 379 test invocations with
+abacus-common 8.3.6 and JaCoCo 0.8.15. A JDK 21 child JVM verifies that a
+new worker retains its creator's permission restrictions under a security
+manager while starting with the system class loader and no inherited request data.
 
-| Measure | Covered / total | Coverage |
+| Measure | JDK 21 | JDK 25 |
 | --- | --- | --- |
-| Lines | 609 / 614 | 99.2% |
-| Instructions | 2,824 / 2,849 | 99.1% |
-| Branches | 373 / 387 | 96.4% |
-| Methods | 78 / 78 | 100% |
-| Classes | 4 / 4 | 100% |
+| Lines | 733 / 755 (97.1%) | 735 / 755 (97.4%) |
+| Instructions | 3,743 / 3,835 (97.6%) | 3,749 / 3,835 (97.8%) |
+| Branches | 540 / 577 (93.6%) | 541 / 577 (93.8%) |
+| Methods | 112 / 113 (99.1%) | 112 / 113 (99.1%) |
+| Classes | 13 / 13 (100%) | 13 / 13 (100%) |
 
-Line coverage is the figure tracked here. The five missed lines are all in `EventBus.java`
-and are not reachable from a legal subscriber or the current `ThreadMode` enum:
-
-| Lines | Reason |
-| --- | --- |
-| 864, 1769 | `ThreadMode` defines only `DEFAULT` and `THREAD_POOL_EXECUTOR`. Both are supported, so the unsupported-mode throw and the dispatch `default` arm never run. |
-| 1053–1054 | `Subscriber.on(Object)` exists. The `NoSuchMethodException` catch is a safeguard for a missing contract method. |
-| 1150 | The event-type fallback handles a reflective type that is not a class, parameterized type, generic array, type variable, or wildcard. Cyclic bounds such as `T extends T` are rejected by javac, so a subscriber declaration cannot supply one. |
-
-Partial branch gaps that do not remove a whole line — a null executor passed to the private constructor, an event-id index entry that registration never omits, the null diagnostic fallback, and some `SubIdentifier.equals` field combinations — stay uncovered for the same reason: the public API does not produce those states. Do not manufacture an extra `ThreadMode` constant or a fake reflective type to move the number.
+The uncovered lines are in thread-group fallback paths, checks for unsupported
+thread modes, and reflective method and type resolution. The JDK 21 report
+also missed two lines in the shutdown hook's termination wait. The one unexecuted
+method is the empty task of a virtual thread created solely to identify its
+thread group. The bus never starts that thread.
 
 ## Consolidation guide
 

@@ -6,18 +6,18 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.junit.jupiter.api.Assertions.fail;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.BrokenBarrierException;
+import java.util.concurrent.CyclicBarrier;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
-import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
-import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -298,10 +298,9 @@ public class EventBusLookupCacheTest extends TestBase {
      * {@code false} when a handler without an ID registered after the first read and an event-ID handler unregistered
      * before the second, although a matching handler was registered throughout. The writer below keeps at least one
      * {@code String} handler registered at every instant, so {@code hasSubscribers} must never answer {@code false}.
-     * The race is probabilistic; many handoffs make the old interleaving likely.
+     * Repeated batches exercise the race even when one worker gets scheduled well before the other.
      */
     @Test
-    @Timeout(60)
     void hasSubscribers_whenMatchingHandlersHandOffAcrossEventIds_neverReportsNone() throws Exception {
         EventBus bus = EventBus.create();
         Subscriber<String> named = new Subscriber<>() {
@@ -312,41 +311,67 @@ public class EventBusLookupCacheTest extends TestBase {
         Unfiltered unnamed = new Unfiltered();
         bus.register(named, "named");
 
-        AtomicBoolean done = new AtomicBoolean();
-        AtomicInteger falseAnswers = new AtomicInteger();
-        AtomicInteger queries = new AtomicInteger();
-        // An exception escaping a plain Thread is only printed, and join() still returns normally, so the reader
-        // hands any failure back to be rethrown below (as TestBase.runConcurrently does).
-        AtomicReference<Throwable> readerFailure = new AtomicReference<>();
-        Thread reader = new Thread(() -> {
-            try {
-                while (!done.get()) {
-                    if (!bus.hasSubscribers(String.class)) {
-                        falseAnswers.incrementAndGet();
-                    }
-                    queries.incrementAndGet();
-                }
-            } catch (Throwable e) {
-                readerFailure.set(e);
-            }
-        });
-        reader.start();
-        try {
-            for (int i = 0; i < 50_000; i++) {
-                // Register the replacement before removing the current handler, in both directions.
-                bus.register(unnamed).unregister(named);
-                bus.register(named, "named").unregister(unnamed);
-            }
-        } finally {
-            done.set(true);
-            reader.join();
-        }
+        // A writer used to be able to finish every handoff before the reader ran once. Synchronize
+        // only between batches so the operations inside each batch can still race freely.
+        CyclicBarrier startBatch = new CyclicBarrier(2);
+        Runnable handoff = () -> {
+            bus.register(unnamed).unregister(named);
+            bus.register(named, "named").unregister(unnamed);
+        };
+        Runnable query = () -> assertTrue(bus.hasSubscribers(String.class), "A matching handler was registered throughout");
+        runConcurrently(() -> runBatches(startBatch, handoff), () -> runBatches(startBatch, query));
+    }
 
-        if (readerFailure.get() != null) {
-            fail("hasSubscribers failed on the reader thread", readerFailure.get());
+    private static void runBatches(CyclicBarrier startBatch, Runnable operation) {
+        for (int batch = 0; batch < 50; batch++) {
+            try {
+                startBatch.await(5, TimeUnit.SECONDS);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new AssertionError(e);
+            } catch (BrokenBarrierException | TimeoutException e) {
+                throw new AssertionError("The other worker did not reach the next batch", e);
+            }
+            for (int i = 0; i < 1_000; i++) {
+                operation.run();
+            }
         }
-        assertTrue(queries.get() > 0);
-        assertEquals(0, falseAnswers.get(), "a matching handler was registered throughout every query");
+    }
+
+    @Test
+    void hasSubscribers_whenCheckingOneId_tracksTypeMatchesAndRegistrationChanges() throws Exception {
+        EventBus bus = EventBus.create();
+        class Listener {
+            @Subscribe(strictEventType = true, eventId = "orders")
+            public void number(Number event) {
+            }
+
+            @Subscribe
+            public void code(int event) {
+            }
+        }
+        Listener listener = new Listener();
+        assertThrows(IllegalArgumentException.class, () -> bus.hasSubscribers("orders", null));
+        assertFalse(bus.hasSubscribers("absent", Integer.class));
+        assertTrue(eventIdIndex(bus).isEmpty());
+
+        bus.register(listener);
+        assertTrue(bus.hasSubscribers(null, int.class));
+        assertTrue(bus.hasSubscribers("", Integer.class));
+        assertFalse(bus.hasSubscribers(null, Number.class));
+        assertTrue(bus.hasSubscribers("orders", Number.class));
+        assertFalse(bus.hasSubscribers("orders", Integer.class));
+        assertFalse(bus.hasSubscribers("ORDERS", Number.class));
+
+        bus.register(listener, "new");
+        assertTrue(bus.hasSubscribers(Integer.class));
+        assertFalse(bus.hasSubscribers(null, Integer.class));
+        assertFalse(bus.hasSubscribers("orders", Number.class));
+        assertTrue(bus.hasSubscribers("new", Integer.class));
+        assertTrue(bus.hasSubscribers("new", Number.class));
+        bus.unregister(listener);
+        assertFalse(bus.hasSubscribers("new", Integer.class));
+        assertTrue(eventIdIndex(bus).isEmpty());
     }
 
     @Test
@@ -374,6 +399,37 @@ public class EventBusLookupCacheTest extends TestBase {
     }
 
     @Test
+    void subscribers_afterReplacement_returnsEachMatchingIdentityOnce() {
+        EventBus bus = EventBus.create();
+        // Both methods match a String and the two listeners deliberately compare equal.
+        record Listener(int key) {
+            @Subscribe
+            public void text(String event) {
+            }
+
+            @Subscribe
+            public void any(Object event) {
+            }
+        }
+        Listener first = new Listener(1);
+        Listener second = new Listener(1);
+        bus.register(first).register(second);
+        List<Object> original = bus.subscribers(String.class);
+        bus.register(first, "other").register(first).register(second);
+
+        for (List<Object> matches : List.of(original, bus.subscribers(String.class))) {
+            assertEquals(2, matches.size());
+            assertTrue(matches.stream().anyMatch(listener -> listener == first));
+            assertTrue(matches.stream().anyMatch(listener -> listener == second));
+        }
+        assertTrue(bus.subscribers("other", String.class).isEmpty());
+
+        bus.register(first, "named").register(second, "named").register(first, "named");
+        assertEquals(2, bus.subscribers("named", String.class).size());
+        assertTrue(bus.subscribers(String.class).isEmpty());
+    }
+
+    @Test
     void register_whenClassMetadataIsCached_sharesAnUnmodifiableHandlerList() throws Exception {
         EventBus.create().register(new MixedIds());
         var field = EventBus.class.getDeclaredField("classMetaSubMap");
@@ -385,19 +441,30 @@ public class EventBusLookupCacheTest extends TestBase {
     }
 
     private static Map<?, ?> cache(EventBus bus) throws Exception {
-        var field = EventBus.class.getDeclaredField("listOfEventIdSubMap");
-        field.setAccessible(true);
-        return (Map<?, ?>) field.get(bus);
+        Map<Object, EventBus.SubIdentifier[]> snapshots = new java.util.HashMap<>();
+        for (var entry : eventIdIndex(bus).entrySet()) {
+            EventBus.SubIdentifier[] cached = snapshot(entry.getValue());
+            if (cached != null) {
+                snapshots.put(entry.getKey(), cached);
+            }
+        }
+        return snapshots;
     }
 
     private static EventBus.SubIdentifier[] noEventIdSnapshot(EventBus bus) throws Exception {
-        var field = EventBus.class.getDeclaredField("noEventIdSubs");
+        var field = EventBus.class.getDeclaredField("unqualifiedRoute");
         field.setAccessible(true);
-        return (EventBus.SubIdentifier[]) field.get(bus);
+        return snapshot(field.get(bus));
+    }
+
+    private static EventBus.SubIdentifier[] snapshot(Object route) throws Exception {
+        var field = route.getClass().getDeclaredField("snapshot");
+        field.setAccessible(true);
+        return (EventBus.SubIdentifier[]) field.get(route);
     }
 
     private static Map<?, ?> eventIdIndex(EventBus bus) throws Exception {
-        var field = EventBus.class.getDeclaredField("registeredEventIdSubMap");
+        var field = EventBus.class.getDeclaredField("routes");
         field.setAccessible(true);
         return (Map<?, ?>) field.get(bus);
     }

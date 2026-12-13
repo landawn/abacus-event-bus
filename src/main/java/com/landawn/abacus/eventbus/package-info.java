@@ -13,30 +13,27 @@
  */
 
 /**
- * A lightweight, thread-safe publish-subscribe event system for loosely coupled components.
+ * Publishes Java objects to matching handlers on a thread-safe {@link EventBus}.
+ * Use {@link EventBus#create()} for an independent bus or {@link EventBus#getDefault()} for the
+ * shared default instance.
  *
- * <p>{@link EventBus} delivers posted events to registered {@link Subscriber} instances and to
- * public instance methods marked with {@link Subscribe}. Obtain the process-wide bus with
- * {@link EventBus#getDefault()} or create a dedicated instance with {@link EventBus#create()} or one of its
- * overloads.</p>
+ * <p>Register a {@link Subscriber} or an object with public methods annotated with {@link Subscribe}.
+ * The bus routes each event by its runtime class and an optional event ID. Handlers without an ID
+ * receive only posts without an ID. The bus tracks subscribers by identity, so keep the same instance
+ * for {@link EventBus#unregister(Object)}. Use {@link EventBus#hasSubscribers(String, Class)}
+ * to check one ID, passing null for a post without an ID. {@link EventBus#hasSubscribers(Class)}
+ * checks all IDs.</p>
  *
- * <p>Supported features:</p>
- * <ul>
- *   <li>Delivery by event type, including inherited types. Parameterized event types match on their raw class.</li>
- *   <li>Optional event identifiers so a post targets a subset of subscribers.</li>
- *   <li>Sticky events that are retained and replayed to newly registered {@code @Subscribe(sticky = true)} handlers.</li>
- *   <li>{@link com.landawn.abacus.util.ThreadMode} control for synchronous or executor-based delivery.</li>
- *   <li>Interval throttling, consecutive-event deduplication, sticky replay, and strict event-type
- *       matching &mdash; configured only on {@link Subscribe}, not on lambda {@link Subscriber} registration.</li>
- * </ul>
+ * <p>Handlers run synchronously by default. {@link Subscribe#threadMode()} controls executor delivery,
+ * and {@link Subscribe#sticky()} requests replay of retained events. {@link Subscribe#strictEventType()},
+ * {@link Subscribe#intervalMillis()} and {@link Subscribe#deduplicate()} restrict delivery per handler.</p>
  *
- * <p>Accepted callbacks may run concurrently when events are posted from multiple threads, and
- * executor-based ({@code THREAD_POOL_EXECUTOR}) callbacks may run concurrently and out of posting order
- * even when every event is posted from a single thread. Exceptions
- * thrown by a subscriber are caught and logged; they do not abort delivery to other subscribers.</p>
+ * <p>The bus passes the original event object to each handler. A sticky post retains that object
+ * until removal, even if no subscribers are registered. Use immutable payloads when possible
+ * and keep the original instance for {@link EventBus#removeStickyEvent(String, Object)}.</p>
  *
- * @see EventBus
- * @see Subscriber
- * @see Subscribe
+ * <p>Concurrent posts can invoke the same handler concurrently. An executor may also run callbacks
+ * concurrently and out of posting order even with a single publisher. The bus logs callback failures
+ * and continues delivery to other handlers.</p>
  */
 package com.landawn.abacus.eventbus;

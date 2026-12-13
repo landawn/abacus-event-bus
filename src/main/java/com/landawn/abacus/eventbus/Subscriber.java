@@ -15,83 +15,67 @@
 package com.landawn.abacus.eventbus;
 
 /**
- * A functional interface for implementing event subscribers in the EventBus system.
- * Classes implementing this interface can be registered with an {@link EventBus} to receive events
- * of the specified type.
+ * Receives matching events through a single callback. Keep the registered instance to pass to
+ * {@link EventBus#unregister(Object)} when the subscriber is no longer needed.
  *
- * <p>This interface is particularly useful for creating subscribers using lambda expressions
- * or anonymous inner classes. The bus matches events against the type argument {@code E} only when the
- * implementing class reifies it, as an anonymous {@code new Subscriber<Integer>() { ... }}, a named
- * {@code class X implements Subscriber<Integer>}, or a lambda whose target is a sub-interface that fixes it
- * ({@code interface IntSubscriber extends Subscriber<Integer>}) does. A lambda expression or method reference
- * whose target type is {@code Subscriber<E>} itself does not retain {@code E} at runtime, so the bus treats it
- * as accepting any {@code Object}, like an unannotated
- * {@code Subscriber<Object>} or unbound generic implementation: it must be registered with a non-empty event
- * ID (otherwise registration throws {@link IllegalStateException}), and it then receives every event posted
- * with that ID, whatever its type. Delivering an event that is not an {@code E} to such a subscriber fails;
- * the {@code EventBus} catches and logs that failure, so post a single payload type per event ID.</p>
+ * <p>The bus resolves {@code E} from the implementation's generic superclasses and interfaces.
+ * A named or anonymous implementation of {@code Subscriber<String>} receives strings. A lambda
+ * or method reference can preserve that type by targeting a subinterface that fixes {@code E}.
+ * Such an interface can also annotate the callback to configure filtering and replay.
+ * An inherited {@link Subscribe} on the callback supplies its settings without creating
+ * a second subscription. Separately annotated overloads remain independent handlers.
+ * Parameterized event types match their raw class, so a {@code Subscriber<List<String>>}
+ * also matches lists whose elements have another type.</p>
  *
- * <p><b>Usage Examples with lambda expression:</b></p>
  * <pre>{@code
- * EventBus eventBus = EventBus.getDefault();
- *
- * // Lambda subscriber: receives every event posted with "stringEvents"
- * eventBus.register((Subscriber<String>) event -> {
- *     System.out.println("Received: " + event);
- * }, "stringEvents");
- *
- * // Lambda subscriber: receives every event posted with "userEvents"
- * eventBus.register((Subscriber<UserLoginEvent>) event -> {
- *     System.out.println("User logged in: " + event.getUserId());
- * }, "userEvents");
- * }</pre>
- *
- * <p><b>Usage Examples with anonymous inner class:</b></p>
- * <pre>{@code
- * Subscriber<Integer> numberSubscriber = new Subscriber<Integer>() {
+ * interface StatusListener extends Subscriber<String> {
  *     @Override
- *     public void on(Integer event) {
- *         System.out.println("Number received: " + event);
- *     }
- * };
- * eventBus.register(numberSubscriber, "numberEvents");
- * }</pre>
- *
- * <p><b>Usage Examples with method reference:</b></p>
- * <pre>{@code
- * class MyHandler {
- *     public void handleString(String message) {
- *         System.out.println("Handling: " + message);
- *     }
+ *     @Subscribe(sticky = true)
+ *     void on(String status);
  * }
  *
- * MyHandler handler = new MyHandler();
- * eventBus.register((Subscriber<String>) handler::handleString, "messages");
+ * EventBus bus = EventBus.create();
+ * StatusListener listener = System.out::println;
+ * bus.postSticky("ready");
+ * bus.register(listener);  // prints "ready"
+ * bus.post("busy");        // prints "busy"
+ * bus.unregister(listener);
  * }</pre>
  *
- * @param <E> the type of event this subscriber will receive
- * @see EventBus
+ * <p>A lambda or method reference targeting {@code Subscriber<String>} directly loses the type
+ * argument at runtime. The bus treats it as an unannotated {@code Subscriber<Object>}. All such
+ * subscribers require a non-empty event ID or registration throws {@link IllegalStateException}.
+ * The bus attempts delivery of every event with that ID, so use one payload type per ID to avoid
+ * cast failures inside the callback. The same ID requirement applies to named implementations
+ * whose unannotated callback resolves to {@code Object}. Annotate that callback with
+ * {@link Subscribe} to receive all event types without an ID.</p>
+ *
+ * <pre>{@code
+ * EventBus bus = EventBus.create();
+ * Subscriber<String> listener = System.out::println;
+ * bus.register(listener, "status");
+ * bus.post("status", "ready");
+ * bus.unregister(listener);
+ * }</pre>
+ *
+ * @param <E> the event type accepted by the callback
+ * @see EventBus#register(Object)
+ * @see EventBus#register(Subscriber, String)
  * @see Subscribe
  */
 @FunctionalInterface
 public interface Subscriber<E> {
 
     /**
-     * Called when a matching event is posted to the {@link EventBus}; see the class description for how
-     * {@code E} is matched (a lambda typed as {@code Subscriber<E>} itself receives every event posted with its
-     * event ID, whatever its type).
+     * Handles an event selected by the bus. By default, the callback runs synchronously on the
+     * posting thread or, for sticky replay, the registering thread. A registration override takes
+     * precedence over the annotated {@link Subscribe#threadMode() thread mode}. The same callback
+     * can run concurrently on multiple threads.
      *
-     * <p>The method will be called on the thread determined by the
-     * {@link com.landawn.abacus.util.ThreadMode} supplied during registration. Without a registration
-     * override, an implementation method's {@link Subscribe} annotation supplies the mode;
-     * otherwise {@link com.landawn.abacus.util.ThreadMode#DEFAULT} applies.</p>
+     * <p>The bus catches and logs callback failures. Calling this method directly bypasses the bus's
+     * routing, filtering, thread selection and exception handling.</p>
      *
-     * <p>Implementations should handle the event and should avoid throwing unchecked exceptions.
-     * Any exceptions thrown will be caught and logged by the {@code EventBus}.</p>
-     *
-     * @param event the event instance posted to the {@code EventBus}; never {@code null} when the
-     *              {@code EventBus} invokes this method, because the bus rejects {@code null} events
-     *              (direct callers are not bound by that guarantee)
+     * @param event the event, always non-null when delivered by the bus
      */
     void on(E event);
 }
