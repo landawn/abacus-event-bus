@@ -104,6 +104,23 @@ public class EventBusReflectionTest extends TestBase {
     }
 
     @Test
+    void register_whenProxyListsRawSuperinterfaceBeforeSpecializedSubinterface_preservesSpecialization() {
+        List<Object> events = new ArrayList<>();
+        Object subscriberProxy = recordingProxy(events, Subscriber.class, TextSubscriber.class);
+        Object genericProxy = recordingProxy(events, GenericListener.class, TextListener.class);
+
+        for (Object proxy : List.of(subscriberProxy, genericProxy)) {
+            events.clear();
+            EventBus bus = EventBus.create().register(proxy);
+            assertTrue(bus.subscribers(String.class).isEmpty());
+            assertTrue(bus.subscribers("parent", String.class).isEmpty());
+            bus.post("ignored").post("parent", "ignored").post("text", 3).post("text", "first");
+            bus.register(proxy, "override").post("override", "second");
+            assertEquals(List.of("first", "second"), events);
+        }
+    }
+
+    @Test
     void register_whenProxyInheritsAnIndependentOverload_keepsBothChannels() {
         List<Object> events = new ArrayList<>();
         Object proxy = recordingProxy(events, NumberCallback.class, CompositeSubscriber.class);

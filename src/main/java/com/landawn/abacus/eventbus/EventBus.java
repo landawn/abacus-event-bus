@@ -1293,9 +1293,31 @@ public final class EventBus {
         }
         result.put(rawType, bindings);
         collectTypeBindings(erase ? rawType.getSuperclass() : rawType.getGenericSuperclass(), bindings, result, forSignature);
-        for (final Type interfaceType : erase ? rawType.getInterfaces() : rawType.getGenericInterfaces()) {
+        final Type[] interfaces = erase ? rawType.getInterfaces() : rawType.getGenericInterfaces();
+        for (final Type interfaceType : interfaces) {
+            // Generated adapters (such as Proxy or javac intersection lambdas) can list a raw
+            // generic superinterface ahead of a subinterface that parameterizes it. Defer to the
+            // subinterface so its type arguments are not masked by empty raw bindings.
+            if (!erase && isRedundantRawSuperinterface(interfaceType, interfaces, bindings)) {
+                continue;
+            }
             collectTypeBindings(interfaceType, bindings, result, forSignature);
         }
+    }
+
+    private static boolean isRedundantRawSuperinterface(final Type candidate, final Type[] interfaces, final Map<TypeVariable<?>, Type> bindings) {
+        if (!(candidate instanceof Class<?> superInterface) || superInterface.getTypeParameters().length == 0) {
+            return false;
+        }
+        for (final Type other : interfaces) {
+            if (other != candidate) {
+                final Class<?> rawOther = eventType(other, bindings);
+                if (superInterface != rawOther && superInterface.isAssignableFrom(rawOther)) {
+                    return true;
+                }
+            }
+        }
+        return false;
     }
 
     private static void bindTypeParameters(final ParameterizedType type, final Map<TypeVariable<?>, Type> bindings, final boolean forSignature) {
