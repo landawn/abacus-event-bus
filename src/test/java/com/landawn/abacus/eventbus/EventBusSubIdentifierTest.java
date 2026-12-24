@@ -25,9 +25,9 @@ public class EventBusSubIdentifierTest extends TestBase {
         Method on = Handler.class.getMethod("on", String.class);
         Method other = Handler.class.getMethod("other", String.class);
 
-        EventBus.SubIdentifier protoA = new EventBus.SubIdentifier(on, on.getParameterTypes()[0]);
-        EventBus.SubIdentifier protoB = new EventBus.SubIdentifier(on, on.getParameterTypes()[0]);
-        EventBus.SubIdentifier protoOther = new EventBus.SubIdentifier(other, other.getParameterTypes()[0]);
+        EventBus.SubIdentifier protoA = prototype(on, String.class);
+        EventBus.SubIdentifier protoB = prototype(on, String.class);
+        EventBus.SubIdentifier protoOther = prototype(other, String.class);
 
         assertEquals(protoA, protoA);
         assertEquals(protoA, protoB);
@@ -53,15 +53,15 @@ public class EventBusSubIdentifierTest extends TestBase {
 
         Method zeroInterval = Handler.class.getMethod("zeroInterval", String.class);
         Method negativeInterval = Handler.class.getMethod("negativeInterval", String.class);
-        EventBus.SubIdentifier zeroSub = new EventBus.SubIdentifier(zeroInterval, String.class);
-        EventBus.SubIdentifier negSub = new EventBus.SubIdentifier(negativeInterval, String.class);
+        EventBus.SubIdentifier zeroSub = new EventBus.SubIdentifier(prototype(zeroInterval, String.class), handler, null, null);
+        EventBus.SubIdentifier negSub = new EventBus.SubIdentifier(prototype(negativeInterval, String.class), handler, null, null);
         assertEquals(0L, zeroSub.intervalMillis);
         assertEquals(0L, negSub.intervalMillis);
         assertTrue(negSub.filterState == null, "Non-positive intervalMillis disables throttling without FilterState");
 
         Method genericOn = Subscriber.class.getMethod("on", Object.class);
-        EventBus.SubIdentifier strings = new EventBus.SubIdentifier(genericOn, String.class);
-        EventBus.SubIdentifier numbers = new EventBus.SubIdentifier(genericOn, Number.class);
+        EventBus.SubIdentifier strings = prototype(genericOn, String.class);
+        EventBus.SubIdentifier numbers = prototype(genericOn, Number.class);
         assertNotEquals(strings, numbers, "Resolved generic event types are part of subscriber identity");
     }
 
@@ -76,17 +76,22 @@ public class EventBusSubIdentifierTest extends TestBase {
         }
 
         final Method method = SubscriberWithInterval.class.getDeclaredMethod("onEvent", String.class);
-        final EventBus.SubIdentifier sub = new EventBus.SubIdentifier(method, String.class);
+        final EventBus.SubIdentifier sub = new EventBus.SubIdentifier(prototype(method, String.class), new SubscriberWithInterval(), null, null);
         final long intervalNanos = TimeUnit.MILLISECONDS.toNanos(100);
 
         assertFalse(sub.isWithinPostInterval(firstPostTime));
 
-        sub.recordPostTime(firstPostTime);
+        sub.filterState.lastPostTimeNanos = firstPostTime;
+        sub.filterState.hasPosted = true;
 
         assertTrue(sub.isWithinPostInterval(firstPostTime));
         assertTrue(sub.isWithinPostInterval(firstPostTime + intervalNanos - 1));
         assertFalse(sub.isWithinPostInterval(firstPostTime + intervalNanos));
         assertFalse(sub.isWithinPostInterval(firstPostTime - 1));
+    }
+
+    private static EventBus.SubIdentifier prototype(final Method method, final Class<?> eventType) {
+        return new EventBus.SubIdentifier(method, method, eventType, null, false);
     }
 
     public static class Handler {

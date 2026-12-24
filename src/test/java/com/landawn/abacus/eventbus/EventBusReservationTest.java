@@ -244,7 +244,7 @@ public class EventBusReservationTest extends TestBase {
     @Test
     void reservation_whenRejected_repeatedCompletionPreservesPreviousDelivery() throws Exception {
         EventBus.SubIdentifier identifier = asyncIdentifier(new DeduplicatedHandler());
-        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
+        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class);
         reserve.setAccessible(true);
         Class<?> reservationType = reserve.getReturnType();
         Method commit = EventBus.SubIdentifier.class.getDeclaredMethod("commit", reservationType);
@@ -255,9 +255,9 @@ public class EventBusReservationTest extends TestBase {
         current.setAccessible(true);
         committed.setAccessible(true);
         rejected.setAccessible(true);
-        Object accepted = reserve.invoke(identifier, "accepted", false);
+        Object accepted = reserve.invoke(identifier, "accepted");
         commit.invoke(identifier, accepted);
-        Object failed = reserve.invoke(identifier, "rejected", false);
+        Object failed = reserve.invoke(identifier, "rejected");
 
         release.invoke(identifier, failed);
         release.invoke(identifier, failed);
@@ -269,7 +269,7 @@ public class EventBusReservationTest extends TestBase {
         assertTrue(rejected.getBoolean(failed));
         assertFalse(committed.getBoolean(failed), "A late commit must not revive a rejected reservation");
 
-        Object retry = reserve.invoke(identifier, "rejected", false);
+        Object retry = reserve.invoke(identifier, "rejected");
         commit.invoke(identifier, retry);
         assertSame(retry, current.get(identifier.filterState));
         assertEquals("rejected", identifier.filterState.previousEvent);
@@ -320,7 +320,7 @@ public class EventBusReservationTest extends TestBase {
     @Test
     void release_whenOlderSubmissionsFailWhileNewerArePending_doesNotRetainRejectedHistory() throws Exception {
         final EventBus.SubIdentifier identifier = asyncIdentifier(new DeduplicatedHandler());
-        final Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
+        final Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class);
         reserve.setAccessible(true);
         final Method release = EventBus.SubIdentifier.class.getDeclaredMethod("release", reserve.getReturnType());
         final java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
@@ -328,9 +328,9 @@ public class EventBusReservationTest extends TestBase {
         current.setAccessible(true);
         previous.setAccessible(true);
 
-        Object older = reserve.invoke(identifier, "event-0", false);
+        Object older = reserve.invoke(identifier, "event-0");
         for (int i = 1; i <= 64; i++) {
-            final Object newer = reserve.invoke(identifier, "event-" + i, false);
+            final Object newer = reserve.invoke(identifier, "event-" + i);
             release.invoke(identifier, older);
             older = newer;
         }
@@ -345,11 +345,10 @@ public class EventBusReservationTest extends TestBase {
         assertNull(identifier.filterState.previousEvent);
     }
 
-    @ParameterizedTest(name = "commitImmediately={0}")
-    @ValueSource(booleans = { false, true })
-    void commit_whenOlderSubmissionsAreStillPending_detachesAllObsoleteHistory(boolean commitImmediately) throws Exception {
+    @Test
+    void commit_whenOlderSubmissionsAreStillPending_detachesAllObsoleteHistory() throws Exception {
         EventBus.SubIdentifier identifier = asyncIdentifier(new DeduplicatedHandler());
-        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
+        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class);
         reserve.setAccessible(true);
         Class<?> type = reserve.getReturnType();
         Method commit = EventBus.SubIdentifier.class.getDeclaredMethod("commit", type);
@@ -357,13 +356,11 @@ public class EventBusReservationTest extends TestBase {
         java.lang.reflect.Field previous = type.getDeclaredField("previous");
         previous.setAccessible(true);
 
-        Object oldest = reserve.invoke(identifier, "oldest", false);
-        Object pending = reserve.invoke(identifier, "pending", false);
+        Object oldest = reserve.invoke(identifier, "oldest");
+        Object pending = reserve.invoke(identifier, "pending");
         assertSame(oldest, previous.get(pending));
-        Object latest = reserve.invoke(identifier, "latest", commitImmediately);
-        if (!commitImmediately) {
-            commit.invoke(identifier, latest);
-        }
+        Object latest = reserve.invoke(identifier, "latest");
+        commit.invoke(identifier, latest);
         release.invoke(identifier, oldest);
 
         // The executor may keep the middle submission alive after the older one has failed.
@@ -372,38 +369,122 @@ public class EventBusReservationTest extends TestBase {
         assertEquals("latest", identifier.filterState.previousEvent);
     }
 
+    /**
+     * Runs every interleaving of three overlapping submissions, where each one is reserved, may start its callback, and
+     * has its {@code execute} call return or throw. After every step the filter state must be that of the newest
+     * submission that was not rejected, and the retained history must end at the newest committed one.
+     */
     @Test
-    void post_whenSynchronousDeliveryIsReserved_commitsWithoutHistoryThatOlderFailuresCouldRestore() throws Exception {
-        final DeduplicatedHandler subscriber = new DeduplicatedHandler();
-        final EventBus.SubIdentifier identifier = asyncIdentifier(subscriber);
-        final Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
-        reserve.setAccessible(true);
-        final Method release = EventBus.SubIdentifier.class.getDeclaredMethod("release", reserve.getReturnType());
-        final java.lang.reflect.Field current = EventBus.FilterState.class.getDeclaredField("currentReservation");
-        final java.lang.reflect.Field previous = reserve.getReturnType().getDeclaredField("previous");
-        final java.lang.reflect.Field committed = reserve.getReturnType().getDeclaredField("committed");
-        current.setAccessible(true);
-        previous.setAccessible(true);
-        committed.setAccessible(true);
-        final Object pending = reserve.invoke(identifier, "pending", false);
+    void reservation_whenSubmissionsInterleave_alwaysExposesNewestAcceptedAttempt() throws Exception {
+        final ReservationModel model = new ReservationModel(3);
+        model.explore(0, 0, 0, 0);
+        assertEquals(5_440, model.interleavings);
+    }
 
-        EventBus.create().deliver(identifier, "synchronous");
+    /** Drives the real state machine and a trivial per-submission status array through the same steps. */
+    private static final class ReservationModel {
+        private final int submissions;
+        private final int[] path;
+        private final Method record;
+        private final Method commit;
+        private final Method release;
+        private final java.lang.reflect.Field current;
+        private final java.lang.reflect.Field previous;
+        int interleavings;
 
-        final Object synchronous = current.get(identifier.filterState);
-        assertTrue(committed.getBoolean(synchronous), "a synchronous attempt is permanent as soon as it is reserved");
-        assertNull(previous.get(synchronous), "a permanent reservation keeps no history");
-        release.invoke(identifier, pending);
-        assertSame(synchronous, current.get(identifier.filterState), "an older failed submission must not roll back a delivered event");
-        assertEquals("synchronous", identifier.filterState.previousEvent);
-        assertEquals(List.of("synchronous"), subscriber.received);
+        ReservationModel(final int submissions) throws Exception {
+            this.submissions = submissions;
+            path = new int[submissions * 3];
+            record = EventBus.SubIdentifier.class.getDeclaredMethod("recordReservation", long.class, Object.class);
+            record.setAccessible(true);
+            commit = EventBus.SubIdentifier.class.getDeclaredMethod("commit", record.getReturnType());
+            release = EventBus.SubIdentifier.class.getDeclaredMethod("release", record.getReturnType());
+            current = EventBus.FilterState.class.getDeclaredField("currentReservation");
+            current.setAccessible(true);
+            previous = record.getReturnType().getDeclaredField("previous");
+            previous.setAccessible(true);
+        }
+
+        /** Step 0 reserves the next submission. Steps 1 + 3i, 2 + 3i and 3 + 3i start callback i, return from and throw from execute i. */
+        void explore(final int depth, final int reserved, final int started, final int finished) throws Exception {
+            if (reserved == submissions && finished == (1 << submissions) - 1) {
+                interleavings++;
+                replay(depth);
+                return;
+            }
+            if (reserved < submissions) {
+                path[depth] = 0;
+                explore(depth + 1, reserved + 1, started, finished);
+            }
+            for (int i = 0; i < reserved; i++) {
+                final int bit = 1 << i;
+                if ((finished & bit) == 0) {
+                    if ((started & bit) == 0) {
+                        path[depth] = 1 + 3 * i;
+                        explore(depth + 1, reserved, started | bit, finished);
+                    }
+                    path[depth] = 2 + 3 * i;
+                    explore(depth + 1, reserved, started, finished | bit);
+                    path[depth] = 3 + 3 * i;
+                    explore(depth + 1, reserved, started, finished | bit);
+                }
+            }
+        }
+
+        private void replay(final int steps) throws Exception {
+            final EventBus.SubIdentifier identifier = asyncIdentifier(new ThrottledDeduplicatedHandler());
+            final EventBus.FilterState state = identifier.filterState;
+            final Object[] reservations = new Object[submissions];
+            final char[] expected = new char[submissions]; // P(ending), C(ommitted) or R(ejected)
+            final String description = java.util.Arrays.toString(java.util.Arrays.copyOf(path, steps));
+            int count = 0;
+
+            for (int step = 0; step < steps; step++) {
+                if (path[step] == 0) {
+                    reservations[count] = record.invoke(identifier, 1_000L + count, "event-" + count);
+                    expected[count++] = 'P';
+                } else {
+                    final int index = (path[step] - 1) / 3;
+                    if ((path[step] - 1) % 3 < 2) {
+                        assertEquals(expected[index] != 'R', commit.invoke(identifier, reservations[index]), description);
+                        expected[index] = expected[index] == 'P' ? 'C' : expected[index];
+                    } else {
+                        release.invoke(identifier, reservations[index]);
+                        expected[index] = expected[index] == 'P' ? 'R' : expected[index];
+                    }
+                }
+
+                final int newest = newestAccepted(expected, count - 1);
+                assertEquals(newest >= 0, state.hasPosted, description);
+                assertEquals(newest < 0 ? null : "event-" + newest, state.previousEvent, description);
+                assertEquals(newest < 0 ? 0 : 1_000L + newest, state.lastPostTimeNanos, description);
+
+                Object retained = current.get(state);
+                for (int i = newest; i >= 0; i = newestAccepted(expected, i - 1)) {
+                    assertSame(reservations[i], retained, description);
+                    retained = previous.get(retained);
+                    if (expected[i] == 'C') {
+                        break;
+                    }
+                }
+                assertNull(retained, "Obsolete history is retained after " + description);
+            }
+        }
+
+        private static int newestAccepted(final char[] status, final int from) {
+            int index = from;
+            while (index >= 0 && status[index] == 'R') {
+                index--;
+            }
+            return index;
+        }
     }
 
     @Test
     void reservePost_whenEqualityMovesAcceptedTimeIntoInterval_suppressesEvent() throws Exception {
         IntervalDedupHandler subscriber = new IntervalDedupHandler();
-        EventBus.SubIdentifier prototype = new EventBus.SubIdentifier(IntervalDedupHandler.class.getMethod("onEvent", Object.class), Object.class);
-        EventBus.SubIdentifier identifier = new EventBus.SubIdentifier(prototype, subscriber, null, ThreadMode.DEFAULT);
-        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class, boolean.class);
+        EventBus.SubIdentifier identifier = identifier(subscriber, Object.class, ThreadMode.DEFAULT);
+        Method reserve = EventBus.SubIdentifier.class.getDeclaredMethod("reservePost", Object.class);
         reserve.setAccessible(true);
         Class<?> reservationType = reserve.getReturnType();
         java.lang.reflect.Field accepted = reservationType.getDeclaredField("accepted");
@@ -412,14 +493,14 @@ public class EventBusReservationTest extends TestBase {
         interval.setAccessible(true);
 
         RetimingEvent first = new RetimingEvent(identifier);
-        Object acceptedReservation = reserve.invoke(identifier, first, false);
+        Object acceptedReservation = reserve.invoke(identifier, first);
         assertTrue(accepted.getBoolean(acceptedReservation));
         assertSame(first, identifier.filterState.previousEvent);
 
         // The first check must see an expired interval. equals() then moves the accepted timestamp to now,
         // which is what the recheck after equality is there to notice.
-        identifier.recordPostTime(System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
-        Object suppressed = reserve.invoke(identifier, new RetimingEvent(identifier), false);
+        recordPostTime(identifier, System.nanoTime() - TimeUnit.SECONDS.toNanos(120));
+        Object suppressed = reserve.invoke(identifier, new RetimingEvent(identifier));
 
         assertSame(interval.get(null), suppressed);
         assertFalse(accepted.getBoolean(suppressed));
@@ -444,6 +525,12 @@ public class EventBusReservationTest extends TestBase {
         }
     }
 
+    public static class ThrottledDeduplicatedHandler {
+        @Subscribe(threadMode = ThreadMode.THREAD_POOL_EXECUTOR, intervalMillis = 200, deduplicate = true)
+        public void onEvent(String event) {
+        }
+    }
+
     public static class IntervalDedupHandler {
         @Subscribe(intervalMillis = 60_000, deduplicate = true)
         public void onEvent(Object event) {
@@ -461,7 +548,7 @@ public class EventBusReservationTest extends TestBase {
         @Override
         public boolean equals(Object other) {
             if (other instanceof RetimingEvent && other != this) {
-                identifier.recordPostTime(System.nanoTime());
+                recordPostTime(identifier, System.nanoTime());
             }
             return false;
         }
@@ -514,8 +601,17 @@ public class EventBusReservationTest extends TestBase {
     }
 
     private static EventBus.SubIdentifier asyncIdentifier(final Object subscriber) throws Exception {
-        final EventBus.SubIdentifier prototype = new EventBus.SubIdentifier(subscriber.getClass().getMethod("onEvent", String.class), String.class);
-        return new EventBus.SubIdentifier(prototype, subscriber, null, ThreadMode.THREAD_POOL_EXECUTOR);
+        return identifier(subscriber, String.class, ThreadMode.THREAD_POOL_EXECUTOR);
+    }
+
+    private static EventBus.SubIdentifier identifier(final Object subscriber, final Class<?> eventType, final ThreadMode mode) throws Exception {
+        final Method method = subscriber.getClass().getMethod("onEvent", eventType);
+        return new EventBus.SubIdentifier(new EventBus.SubIdentifier(method, method, eventType, null, false), subscriber, null, mode);
+    }
+
+    private static void recordPostTime(final EventBus.SubIdentifier identifier, final long timeNanos) {
+        identifier.filterState.lastPostTimeNanos = timeNanos;
+        identifier.filterState.hasPosted = true;
     }
 
     private static void verifyOverlappingIntervalRejections(final boolean rejectNewerFirst) throws Exception {
@@ -544,11 +640,11 @@ public class EventBusReservationTest extends TestBase {
 
         // Use a deterministic past accepted time, avoiding real sleeps between throttled submissions.
         final long priorAcceptedTime = System.nanoTime() - TimeUnit.SECONDS.toNanos(10);
-        final Method record = EventBus.SubIdentifier.class.getDeclaredMethod("recordReservation", long.class, Object.class, boolean.class);
+        final Method record = EventBus.SubIdentifier.class.getDeclaredMethod("recordReservation", long.class, Object.class);
         record.setAccessible(true);
         final Method commit = EventBus.SubIdentifier.class.getDeclaredMethod("commit", record.getReturnType());
         synchronized (identifier) {
-            commit.invoke(identifier, record.invoke(identifier, priorAcceptedTime, "accepted", false));
+            commit.invoke(identifier, record.invoke(identifier, priorAcceptedTime, "accepted"));
         }
 
         final AtomicReference<Throwable> failure = new AtomicReference<>();
@@ -568,7 +664,7 @@ public class EventBusReservationTest extends TestBase {
             posting[0].start();
             assertTrue(entered[0].await(5, TimeUnit.SECONDS));
             synchronized (identifier) {
-                identifier.recordPostTime(priorAcceptedTime);
+                recordPostTime(identifier, priorAcceptedTime);
             }
             posting[1].start();
             assertTrue(entered[1].await(5, TimeUnit.SECONDS));

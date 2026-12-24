@@ -1,6 +1,8 @@
 package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -422,5 +424,135 @@ public class EventBusRegistrationTest extends TestBase {
 
     private static Stream<Arguments> callbackRegistrations() {
         return Stream.of(CallbackStyle.values()).flatMap(style -> Stream.of(Arguments.of(style, false), Arguments.of(style, true)));
+    }
+
+    @Test
+    void unregister_whenOneSubscriberSurvivesBurst_releasesPeakTableAndKeepsRegistration() throws Exception {
+        final java.lang.reflect.Field registrations = EventBus.class.getDeclaredField("registrations");
+        registrations.setAccessible(true);
+        final EventBus bus = EventBus.create();
+        final List<Object> received = new ArrayList<>();
+        final Subscriber<Object> survivor = received::add;
+        bus.register(survivor, "id");
+        final List<Subscriber<Object>> burst = new ArrayList<>();
+        for (int i = 0; i < 1_000; i++) {
+            final int index = i;
+            // Capture a value so every lambda evaluation creates a distinct instance.
+            final Subscriber<Object> subscriber = event -> assertTrue(index >= 0);
+            burst.add(subscriber);
+            bus.register(subscriber, "id");
+        }
+        final Object peakTable = registrations.get(bus);
+
+        burst.forEach(bus::unregister);
+
+        assertNotSame(peakTable, registrations.get(bus), "IdentityHashMap never shrinks, so the peak-sized map must be replaced");
+        assertEquals(1, bus.countOfSubscribers());
+        assertEquals(List.of(survivor), bus.allSubscribers());
+        assertTrue(bus.hasAnySubscribers(String.class));
+        bus.post("id", "event");
+        assertEquals(List.of("event"), received);
+        bus.unregister(survivor);
+        assertEquals(0, bus.countOfSubscribers());
+        assertFalse(bus.hasAnySubscribers(String.class));
+    }
+
+    @Test
+    void unregister_whenCompactionRunsOutOfMemory_leavesQueriesConsistent() throws Exception {
+        final List<Object> subscribers = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            final Object subscriber = i == 8 ? new IntegerHandler() : new StringSubscriber();
+            subscribers.add(subscriber);
+            eventBus.register(subscriber);
+        }
+        for (int i = 63; i > 8; i--) {
+            eventBus.unregister(subscribers.get(i));
+        }
+        // Cache the snapshot that the next removal must invalidate.
+        assertTrue(eventBus.hasAnySubscribers(Integer.class));
+        replaceWithUncopyableMap(eventBus, "registrations");
+
+        // Going from nine subscribers to eight reaches the compaction threshold.
+        assertThrows(OutOfMemoryError.class, () -> eventBus.unregister(subscribers.get(8)));
+
+        assertEquals(8, eventBus.allSubscribers().size());
+        assertEquals(8, eventBus.countOfSubscribers());
+        assertFalse(eventBus.hasAnySubscribers(Integer.class), "The removed handler must not stay in the cached snapshot");
+    }
+
+    public static class IntegerHandler {
+        @Subscribe
+        public void on(final Integer event) {
+        }
+    }
+
+    /** Unregistering a burst from a replayed callback replaces the map that the running replay looks itself up in. */
+    @Test
+    void register_whenReplayCompactsRegistrations_finishesItsOwnReplay() {
+        final List<Subscriber<Object>> burst = new ArrayList<>();
+        for (int i = 0; i < 128; i++) {
+            final int index = i;
+            final Subscriber<Object> subscriber = event -> assertTrue(index >= 0);
+            burst.add(subscriber);
+            eventBus.register(subscriber, "burst");
+        }
+        eventBus.postSticky("first").postSticky("second").postSticky("third");
+        final List<String> received = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(sticky = true)
+            public void on(final String event) {
+                received.add(event);
+                burst.forEach(eventBus::unregister);
+            }
+        });
+
+        assertHaveSameElements(List.of("first", "second", "third"), received);
+        assertEquals(1, eventBus.countOfSubscribers());
+    }
+
+    @ParameterizedTest(name = "eventId={0}")
+    @ValueSource(strings = { "", "id" })
+    void unregister_whenOneHandlerSurvivesBurst_releasesPeakRouteTable(final String eventId) throws Exception {
+        final List<StringSubscriber> burst = registerBurst(eventId);
+        final StringSubscriber survivor = burst.removeFirst();
+        final Object peakTable = routeHandlers(eventId);
+
+        burst.forEach(eventBus::unregister);
+
+        assertNotSame(peakTable, routeHandlers(eventId), "Hash tables never shrink, so the peak-sized set must be replaced");
+        assertEquals(List.of(survivor), eventBus.subscribers(eventId, String.class));
+        eventBus.unregister(survivor);
+        assertFalse(eventBus.hasSubscribers(eventId, String.class));
+    }
+
+    @Test
+    void register_whenBurstMovesToAnotherId_releasesPeakTableOfOldRoute() throws Exception {
+        final List<StringSubscriber> burst = registerBurst("old");
+        final StringSubscriber survivor = burst.removeFirst();
+        final Object peakTable = routeHandlers("old");
+
+        burst.forEach(subscriber -> eventBus.register(subscriber, "new"));
+
+        assertNotSame(peakTable, routeHandlers("old"));
+        assertEquals(List.of(survivor), eventBus.subscribers("old", String.class));
+        assertEquals(burst.size(), eventBus.subscribers("new", String.class).size());
+    }
+
+    private List<StringSubscriber> registerBurst(final String eventId) {
+        final List<StringSubscriber> burst = new ArrayList<>();
+        for (int i = 0; i < 1_000; i++) {
+            burst.add(new StringSubscriber());
+            eventBus.register(burst.get(i), eventId);
+        }
+        return burst;
+    }
+
+    private Object routeHandlers(final String eventId) throws Exception {
+        final java.lang.reflect.Method routeFor = EventBus.class.getDeclaredMethod("routeFor", String.class);
+        routeFor.setAccessible(true);
+        final Object route = routeFor.invoke(eventBus, eventId.isEmpty() ? null : eventId);
+        final java.lang.reflect.Field handlers = route.getClass().getDeclaredField("handlers");
+        handlers.setAccessible(true);
+        return handlers.get(route);
     }
 }

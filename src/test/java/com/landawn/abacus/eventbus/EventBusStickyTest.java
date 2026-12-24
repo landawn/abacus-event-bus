@@ -3,6 +3,7 @@ package com.landawn.abacus.eventbus;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -444,6 +445,128 @@ public class EventBusStickyTest extends TestBase {
         assertTrue(beforeRemoveLast != afterRemoveLast, "Removing the last named sticky event must replace stickyChannels");
     }
 
+    @ParameterizedTest(name = "eventId={0}")
+    @ValueSource(strings = { "", "channel" })
+    void removeAllStickyEvents_whenSameEventsAreRepostedDuringReplay_skipsOriginalRetentions(String eventId) {
+        String first = "first";
+        String second = "second";
+        eventBus.postSticky(eventId, first).postSticky(eventId, second);
+        List<String> received = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(sticky = true)
+            public void on(String event) {
+                received.add(event);
+                if (received.size() == 1) {
+                    eventBus.removeAllStickyEvents();
+                    // The live deliveries below replace the replay still owed for the other original retention.
+                    eventBus.postSticky(eventId, first).postSticky(eventId, second);
+                }
+            }
+        }, eventId);
+
+        assertEquals(3, received.size(), "One replay before removal, then one live delivery per repost");
+        assertHaveSameElements(List.of(first, second), received.subList(1, 3));
+        assertHaveSameElements(List.of(first, second), eventBus.stickyEvents(eventId, String.class));
+    }
+
+    @ParameterizedTest(name = "eventId={0}")
+    @ValueSource(strings = { "", "channel" })
+    void removeStickyEvent_whenOneEventSurvivesBurst_releasesPeakTableAndKeepsRetention(String eventId) throws Exception {
+        String survivor = "survivor";
+        eventBus.postSticky(eventId, survivor);
+        for (int i = 0; i < 1_000; i++) {
+            eventBus.postSticky(eventId, i);
+        }
+        Object peakTable = retainedMap(eventId);
+
+        assertTrue(eventBus.removeStickyEvents(eventId, Integer.class));
+
+        assertNotSame(peakTable, retainedMap(eventId), "IdentityHashMap never shrinks, so the peak-sized map must be replaced");
+        Object compacted = retainedMap(eventId);
+        eventBus.postSticky(eventId, 1);
+        assertTrue(eventBus.removeStickyEvent(eventId, 1));
+        assertSame(compacted, retainedMap(eventId), "Small channels must not be copied on every removal");
+
+        List<String> replayed = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(sticky = true)
+            public void on(String event) {
+                replayed.add(event);
+            }
+        }, eventId);
+        assertEquals(List.of(survivor), replayed);
+        assertEquals(List.of(survivor), eventBus.stickyEvents(eventId, Object.class));
+        assertTrue(eventBus.removeStickyEvent(eventId, survivor));
+        assertTrue(eventBus.stickyEvents(eventId, Object.class).isEmpty());
+    }
+
+    private Object retainedMap(String eventId) throws Exception {
+        Object channel = stickyChannel(eventId);
+        java.lang.reflect.Field events = channel.getClass().getDeclaredField("events");
+        events.setAccessible(true);
+        return events.get(channel);
+    }
+
+    private Object stickyChannel(String eventId) throws Exception {
+        java.lang.reflect.Method channelFor = EventBus.class.getDeclaredMethod("stickyChannelFor", String.class);
+        channelFor.setAccessible(true);
+        return channelFor.invoke(eventBus, eventId.isEmpty() ? null : eventId);
+    }
+
+    @ParameterizedTest(name = "eventId={0}")
+    @ValueSource(strings = { "", "channel" })
+    void removeStickyEvent_whenCompactionRunsOutOfMemory_neverExposesRemovedEvent(String eventId) throws Exception {
+        List<Object> events = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            events.add(new Object());
+            eventBus.postSticky(eventId, events.get(i));
+        }
+        for (int i = 63; i > 8; i--) {
+            assertTrue(eventBus.removeStickyEvent(eventId, events.get(i)));
+        }
+        // Cache a snapshot that the next removal must invalidate.
+        assertEquals(9, eventBus.stickyEvents(eventId, Object.class).size());
+        replaceWithUncopyableMap(stickyChannel(eventId), "events");
+
+        // Going from nine events to eight reaches the compaction threshold.
+        assertThrows(OutOfMemoryError.class, () -> eventBus.removeStickyEvent(eventId, events.get(8)));
+
+        List<Object> retained = eventBus.stickyEvents(eventId, Object.class);
+        assertEquals(8, retained.size());
+        assertFalse(retained.contains(events.get(8)), "A failed copy must not leave the removed event in the cached snapshot");
+    }
+
+    /** Compaction replaces the channel's map while the replay still holds tokens taken from the old one. */
+    @Test
+    void register_whenReplayTriggersCompaction_replaysEachSurvivorOnce() {
+        List<Object> events = new ArrayList<>();
+        for (int i = 0; i < 256; i++) {
+            events.add(new Object());
+            eventBus.postSticky(events.get(i));
+        }
+        List<Object> received = new ArrayList<>();
+        List<Object> survivors = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(sticky = true)
+            public void on(Object event) {
+                received.add(event);
+                if (received.size() == 1) {
+                    for (Object candidate : events) {
+                        if (candidate != event && survivors.size() < 4) {
+                            survivors.add(candidate);
+                        } else {
+                            eventBus.removeStickyEvent(candidate);
+                        }
+                    }
+                }
+            }
+        });
+
+        assertEquals(5, received.size());
+        assertHaveSameElements(survivors, received.subList(1, 5));
+        assertHaveSameElements(survivors, eventBus.stickyEvents(Object.class));
+    }
+
     @Test
     void removeStickyEvents_whenIdAndTypeMatch_removesAllMatchesAndPreservesOthers() {
         eventBus.postSticky("id1", "first");
@@ -740,5 +863,33 @@ public class EventBusStickyTest extends TestBase {
         assertEquals(4, received.size(), received.toString());
         assertEquals(2, Collections.frequency(received, received.get(0)), received.toString());
         assertTrue(received.containsAll(List.of("a", "b", "c")), received.toString());
+    }
+
+    @Test
+    void removeStickyEvent_whenOneChannelSurvivesBurst_releasesPeakChannelTable() throws Exception {
+        java.lang.reflect.Field channels = EventBus.class.getDeclaredField("stickyChannels");
+        channels.setAccessible(true);
+        eventBus.postSticky("survivor", "kept");
+        for (int i = 0; i < 1_000; i++) {
+            eventBus.postSticky("burst" + i, "event");
+        }
+        Object peakTable = channels.get(eventBus);
+
+        for (int i = 0; i < 1_000; i++) {
+            assertTrue(eventBus.removeStickyEvent("burst" + i, "event"));
+        }
+
+        assertNotSame(peakTable, channels.get(eventBus), "ConcurrentHashMap never shrinks, so the peak-sized map must be replaced");
+        assertEquals(List.of("kept"), eventBus.stickyEvents("survivor", String.class));
+        List<String> replayed = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(sticky = true)
+            public void on(String event) {
+                replayed.add(event);
+            }
+        }, "survivor");
+        assertEquals(List.of("kept"), replayed);
+        assertTrue(eventBus.removeStickyEvent("survivor", "kept"));
+        assertFalse(eventBus.removeAllStickyEvents());
     }
 }

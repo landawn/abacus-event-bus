@@ -47,6 +47,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 import com.landawn.abacus.annotation.SuppressFBWarnings;
 import com.landawn.abacus.logging.Logger;
@@ -188,12 +189,16 @@ public final class EventBus {
     private final Map<String, Route> routes = new ConcurrentHashMap<>();
     private final Route unqualifiedRoute = new Route(NO_SUBS);
     private Map<Object, SubIdentifier[]> registrations = new IdentityHashMap<>(4);
+    /** Largest size of the current {@link #registrations} map. Guarded by {@code routes}. */
+    private int registrationsPeak;
     private volatile int subscriberCount;
     private volatile SubIdentifier[] allHandlersSnapshot = NO_SUBS;
 
     /** Keeping the snapshot with its handlers avoids a second map and a second lookup on an absent ID. */
     private static final class Route {
         Set<SubIdentifier> handlers = new LinkedHashSet<>(2);
+        /** Largest size of the current {@link #handlers} set. */
+        int peak;
         volatile SubIdentifier[] snapshot;
 
         Route() {
@@ -219,19 +224,40 @@ public final class EventBus {
     /** Per-channel sticky retention store and lock-free snapshot, guarded for mutation by {@code routes}. */
     private static final class StickyChannel {
         Map<Object, StickyEvent> events = new IdentityHashMap<>(2);
+        /** Largest size of the current {@link #events} map. */
+        int peak;
         volatile StickyEvent[] snapshot = NO_STICKY_EVENTS;
 
         StickyEvent[] retainedEvents() {
             StickyEvent[] current = snapshot;
             if (current == null) {
-                current = events.isEmpty() ? NO_STICKY_EVENTS : events.values().toArray(NO_STICKY_EVENTS);
+                current = events.values().toArray(NO_STICKY_EVENTS);
                 snapshot = current;
             }
             return current;
         }
+
+        /** Drops all events together with the peak-sized table that {@code clear()} would keep. */
+        void reset() {
+            events = new IdentityHashMap<>(0);
+            peak = 0;
+            snapshot = NO_STICKY_EVENTS;
+        }
+    }
+
+    /**
+     * Returns whether a map that once held {@code peak} entries should be copied into a smaller table.
+     * The JDK's hash tables never shrink, so one entry surviving a burst would otherwise pin the largest table.
+     * Iterating an {@link IdentityHashMap} also costs O(capacity), which would slow every later snapshot. A copy happens only after the size
+     * fell to an eighth of the peak, which keeps the amortized cost of a removal constant.
+     */
+    private static boolean isSparse(final int size, final int peak) {
+        return peak >= 64 && size <= peak >> 3;
     }
 
     private volatile Map<String, StickyChannel> stickyChannels = new ConcurrentHashMap<>();
+    /** Largest size of the current {@link #stickyChannels} map. Guarded by {@code routes}. */
+    private int stickyChannelsPeak;
     private final StickyChannel unqualifiedSticky = new StickyChannel();
 
     /**
@@ -278,31 +304,13 @@ public final class EventBus {
         synchronized (HOOKED_EXECUTORS) {
             // By identity, not equals() (as a WeakHashMap would): a distinct executor service that merely equals
             // a tracked one must be tracked too. No application code runs under this process-wide lock.
-            // Compact stale references and search for executorService in a single pass.
-            boolean found = false;
-            int write = 0;
-            final int size = HOOKED_EXECUTORS.size();
-            for (int read = 0; read < size; read++) {
-                final WeakReference<ExecutorService> ref = HOOKED_EXECUTORS.get(read);
-                if (ref.refersTo(null)) {
-                    continue;
-                }
+            if (HOOKED_EXECUTORS.removeIf(ref -> ref.refersTo(null))) {
+                HOOKED_EXECUTORS.trimToSize(); // This list is never discarded, so do not keep the capacity of an earlier burst.
+            }
+            for (final WeakReference<ExecutorService> ref : HOOKED_EXECUTORS) {
                 if (ref.refersTo(executorService)) {
-                    found = true;
+                    return;
                 }
-                if (write != read) {
-                    HOOKED_EXECUTORS.set(write, ref);
-                }
-                write++;
-            }
-            if (write < size) {
-                HOOKED_EXECUTORS.subList(write, size).clear();
-                if (write == 0) {
-                    HOOKED_EXECUTORS.trimToSize();
-                }
-            }
-            if (found) {
-                return;
             }
 
             try {
@@ -409,8 +417,7 @@ public final class EventBus {
      * guards thread creation in the system group.
      */
     private static ThreadGroup topLevelThreadGroup() {
-        final Thread current = Thread.currentThread();
-        ThreadGroup ancestor = current.getThreadGroup();
+        ThreadGroup ancestor = Thread.currentThread().getThreadGroup();
         ThreadGroup top = ancestor;
 
         try {
@@ -423,20 +430,14 @@ public final class EventBus {
             return ancestor;
         }
 
-        // If the caller is already in the root system group (top == ancestor), descend into a regular child group
-        // such as "main" instead of staying in system.
-        if (top == ancestor) {
-            final ThreadGroup child = regularChildGroup(ancestor, null);
+        // The caller can already be in the system group (top == ancestor). A virtual thread is, and a platform thread
+        // can be, below the synthetic virtual-thread group. A container can also put a ThreadGroup subclass directly
+        // below the system group, pinning its defining loader through the shared pool and hooks. Prefer a regular
+        // child of the system group, such as "main", in all three cases.
+        // Android before API 36 lacks the virtual-thread builder that isVirtualThreadGroup uses.
+        if (top == ancestor || top.getClass() != ThreadGroup.class || (!IOUtil.IS_PLATFORM_ANDROID && isVirtualThreadGroup(top))) {
+            final ThreadGroup child = regularChildGroup(ancestor);
             return child == null ? top : child;
-        }
-
-        // A platform thread can be below the synthetic virtual-thread group. A container can also
-        // put a ThreadGroup subclass directly below the system group, pinning its defining loader
-        // through the shared pool and hooks. Prefer a regular sibling in both cases.
-        // Android before API 36 lacks Thread.isVirtual() and the virtual-thread builder.
-        if (top.getClass() != ThreadGroup.class || (!IOUtil.IS_PLATFORM_ANDROID && (current.isVirtual() || isVirtualThreadGroup(top)))) {
-            final ThreadGroup sibling = regularChildGroup(ancestor, top);
-            return sibling == null ? top : sibling;
         }
 
         return top;
@@ -455,7 +456,7 @@ public final class EventBus {
      * then a group permitting {@link Thread#NORM_PRIORITY}, then any other plain group.
      * Returns {@code null} if none can be found or a security manager denies enumeration.
      */
-    private static ThreadGroup regularChildGroup(final ThreadGroup systemGroup, final ThreadGroup excluded) {
+    private static ThreadGroup regularChildGroup(final ThreadGroup systemGroup) {
         try {
             // Grow the buffer until enumerate() does not fill it, preventing silent truncation under concurrent creation.
             int capacity = Math.max(4, systemGroup.activeGroupCount() + 4);
@@ -475,7 +476,7 @@ public final class EventBus {
 
             for (int i = 0; i < count; i++) {
                 final ThreadGroup candidate = children[i];
-                if (candidate != excluded && candidate.getClass() == ThreadGroup.class && (IOUtil.IS_PLATFORM_ANDROID || !isVirtualThreadGroup(candidate))) {
+                if (candidate.getClass() == ThreadGroup.class && (IOUtil.IS_PLATFORM_ANDROID || !isVirtualThreadGroup(candidate))) {
                     if ("main".equals(candidate.getName())) {
                         return candidate;
                     }
@@ -503,9 +504,6 @@ public final class EventBus {
         final List<ExecutorService> snapshot;
 
         synchronized (HOOKED_EXECUTORS) {
-            if (HOOKED_EXECUTORS.isEmpty()) {
-                return;
-            }
             snapshot = new ArrayList<>(HOOKED_EXECUTORS.size());
             for (final WeakReference<ExecutorService> ref : HOOKED_EXECUTORS) {
                 final ExecutorService executorService = ref.get();
@@ -744,7 +742,7 @@ public final class EventBus {
         }
 
         synchronized (routes) {
-            return registrations.isEmpty() ? new ArrayList<>(0) : new ArrayList<>(registrations.keySet());
+            return new ArrayList<>(registrations.keySet());
         }
     }
 
@@ -859,11 +857,6 @@ public final class EventBus {
             if (snapshot != null) {
                 return snapshot;
             }
-            if (registrations.isEmpty()) {
-                allHandlersSnapshot = NO_SUBS;
-                return NO_SUBS;
-            }
-
             int total = 0;
             for (final SubIdentifier[] subs : registrations.values()) {
                 total += subs.length;
@@ -902,7 +895,7 @@ public final class EventBus {
      *         invalid {@link Subscribe} declaration, inherits conflicting handler settings or event
      *         types, or has an unannotated {@link Subscriber#on(Object)} resolving to {@code Object}
      * @throws TypeNotPresentException if a handler depends on generic type information from a
-     *         supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+     *         supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
      * @throws RuntimeException if a handler cannot be made accessible
      * @see #register(Object, String, ThreadMode)
      */
@@ -922,7 +915,7 @@ public final class EventBus {
      *         types, or has an unannotated {@link Subscriber#on(Object)} resolving to {@code Object}
      *         when {@code eventId} is {@code null} or empty
      * @throws TypeNotPresentException if a handler depends on generic type information from a
-     *         supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+     *         supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
      * @throws RuntimeException if a handler cannot be made accessible
      * @see #register(Object, String, ThreadMode)
      */
@@ -943,7 +936,7 @@ public final class EventBus {
      *         types, has an unannotated {@link Subscriber#on(Object)} resolving to {@code Object},
      *         or {@code threadMode} is unsupported
      * @throws TypeNotPresentException if a handler depends on generic type information from a
-     *         supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+     *         supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
      * @throws RuntimeException if a handler cannot be made accessible
      * @see #register(Object, String, ThreadMode)
      */
@@ -983,7 +976,7 @@ public final class EventBus {
      *         types, has an unannotated {@link Subscriber#on(Object)} resolving to {@code Object}
      *         when {@code eventId} is {@code null} or empty, or {@code threadMode} is unsupported
      * @throws TypeNotPresentException if a handler depends on generic type information from a
-     *         supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+     *         supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
      * @throws RuntimeException if a handler cannot be made accessible
      * @see #register(Object)
      */
@@ -1029,6 +1022,7 @@ public final class EventBus {
             // readers observing countOfSubscribers() cannot read a stale empty snapshot.
             if (previous == null) {
                 subscriberCount = registrations.size();
+                registrationsPeak = Math.max(registrationsPeak, subscriberCount);
             }
 
             if (hasStickySub) {
@@ -1047,6 +1041,10 @@ public final class EventBus {
                         replaySnapshots[i] = channel.retainedEvents();
                     }
                 }
+            }
+
+            if (previous != null) {
+                compactRoutes(previous); // Registering a burst again under another ID empties the old route.
             }
         }
 
@@ -1076,10 +1074,9 @@ public final class EventBus {
                     if (registrations.get(sub.instance) != registration) {
                         return; // A replacement registration performs its own replay.
                     }
-                    // Removing and reposting can restore the same event on this channel during a callback.
-                    // Any mutation or channel removal invalidates channel.snapshot, so a reference match proves
-                    // the original retention is still live; otherwise verify both channel and token identity.
-                    if (channel.snapshot != snapshot && (stickyChannelFor(sub.eventId) != channel || channel.events.get(retained.event) != retained)) {
+                    // Compare tokens, not events: a callback can remove the event and post the same instance again.
+                    // A channel is always emptied before it is dropped, so a detached one holds no token either.
+                    if (channel.events.get(retained.event) != retained) {
                         continue;
                     }
                 }
@@ -1100,20 +1097,20 @@ public final class EventBus {
      * generic parameter resolved in the concrete subscriber's context.
      */
     private static List<SubIdentifier> discoverSubscriberMethods(final Class<?> subscriberClass) {
-        // Fast path for the overwhelmingly common plain lambda / method reference targeting Subscriber<E> directly.
-        if (isPlainSubscriberLambda(subscriberClass)) {
-            return UNTYPED_SUBSCRIBER_PROTOTYPE;
-        }
-
-        final Map<HandlerSignature, List<Candidate>> annotatedMethods = new LinkedHashMap<>();
-        final TypeBindings eventBindings = typeBindings(subscriberClass, false);
         // Dynamic proxies, lambdas/method references, and MethodHandleProxies adapters implement
         // interfaces via generated stubs that lack generic signatures and may omit ACC_BRIDGE
         // (for example, LambdaMetafactory.altMetafactory bridges on JDK 21 or MethodHandleProxies
         // hidden wrappers on JDK 22+). Resolve signatures from the interface contracts instead.
         final boolean isProxy = Proxy.isProxyClass(subscriberClass);
-        final InterfaceSignatures interfaceSignatures = usesInterfaceSignatures(subscriberClass, isProxy) ? new InterfaceSignatures(subscriberClass) : null;
-        boolean hasAnnotatedOn = false;
+        final boolean isAdapter = usesInterfaceSignatures(subscriberClass, isProxy);
+        // Fast path for the overwhelmingly common plain lambda / method reference targeting Subscriber<E> directly.
+        if (isAdapter && !isProxy && isUntypedSubscriber(subscriberClass)) {
+            return UNTYPED_SUBSCRIBER_PROTOTYPE;
+        }
+
+        final Map<HandlerSignature, List<Candidate>> annotatedMethods = new LinkedHashMap<>();
+        final TypeBindings eventBindings = typeBindings(subscriberClass, false);
+        final InterfaceSignatures interfaceSignatures = isAdapter ? new InterfaceSignatures(subscriberClass) : null;
 
         for (final var entry : eventBindings.map.entrySet()) {
             final Class<?> supertype = entry.getKey();
@@ -1151,7 +1148,6 @@ public final class EventBus {
                         interfaceSignatures != null);
                 final HandlerSignature signature = handlerSignature(subscriberClass, method, erasedType, interfaceSignatures);
                 annotatedMethods.computeIfAbsent(signature, key -> new ArrayList<>(1)).add(new Candidate(method, erasedType, resolved));
-                hasAnnotatedOn |= method.getName().equals("on");
             }
         }
 
@@ -1177,7 +1173,7 @@ public final class EventBus {
                 // On a proxy/interface adapter, an unrelated annotated interface can collide on Subscriber.on's
                 // erased stub with an incompatible event type (for example Subscriber<String> vs Listener<Integer>).
                 if (interfaceSignatures != null && !Subscriber.class.isAssignableFrom(selected.method.getDeclaringClass())
-                        && !selected.resolvedType.equals(subscriberEventType)) {
+                        && !equivalentType(selected.resolvedType, subscriberEventType)) {
                     throw new IllegalArgumentException(
                             "Conflicting @Subscribe and Subscriber declarations: " + selected.method + " (" + selected.resolvedType.primary.getTypeName()
                                     + ") and " + SUBSCRIBER_ON_METHOD + " (" + subscriberEventType.primary.getTypeName() + ")");
@@ -1190,12 +1186,13 @@ public final class EventBus {
             // Non-proxy implementations of Subscriber can invoke Subscriber.on(Object) directly without
             // reflection or JPMS opens; proxies keep Method.invoke so InvocationHandler receives the narrower Method.
             final boolean directSubscriber = matchesSubscriberSlot && !isProxy;
-            final Method invocable = directSubscriber ? selected.method : resolveInvocableMethod(subscriberClass, selected.method, eventBindings.map, isProxy);
+            final Method invocable = directSubscriber || isProxy ? selected.method
+                    : resolveInvocableMethod(subscriberClass, selected.method, signature, interfaceSignatures, eventBindings.map.keySet());
             handlers.add(new SubIdentifier(selected.method, invocable, effectiveType.primary, effectiveType.additionalBounds, directSubscriber));
         }
 
         // Invoke the interface contract unless its implementation already has subscription metadata.
-        if (isSubscriber && (!hasAnnotatedOn || !subscriberHandled)) {
+        if (isSubscriber && !subscriberHandled) {
             final ResolvedType effectiveType = interfaceSignatures == null
                     ? widenForRawOverride(subscriberClass, SUBSCRIBER_ON_METHOD, subscriberEventType, eventBindings)
                     : subscriberEventType;
@@ -1205,25 +1202,14 @@ public final class EventBus {
         return List.copyOf(handlers);
     }
 
-    private static boolean isPlainSubscriberLambda(final Class<?> subscriberClass) {
-        if (!subscriberClass.isSynthetic() || Proxy.isProxyClass(subscriberClass) || subscriberClass.getSuperclass() != Object.class) {
-            return false;
-        }
-        final Type[] interfaces;
+    /** Returns whether an interface adapter implements only the raw {@link Subscriber}, as a lambda targeting it directly does. */
+    private static boolean isUntypedSubscriber(final Class<?> adapter) {
         try {
-            interfaces = subscriberClass.getGenericInterfaces();
+            final Type[] interfaces = genericInfo(adapter::getGenericInterfaces);
+            return interfaces.length == 1 && interfaces[0] == Subscriber.class;
         } catch (final TypeNotPresentException e) {
             return false;
         }
-        if (interfaces.length != 1 || interfaces[0] != Subscriber.class) {
-            return false;
-        }
-        for (final Method method : subscriberClass.getDeclaredMethods()) {
-            if (!method.isSynthetic() && method.isAnnotationPresent(Subscribe.class)) {
-                return false;
-            }
-        }
-        return true;
     }
 
     private static boolean usesInterfaceSignatures(final Class<?> subscriberClass, final boolean isProxy) {
@@ -1251,8 +1237,7 @@ public final class EventBus {
     private static ResolvedType widenForRawOverride(final Class<?> subscriberClass, final Method declaration, final ResolvedType resolved,
             final TypeBindings eventBindings) {
         final Class<?> declaring = declaration.getDeclaringClass();
-        if (!eventBindings.rawDerived.contains(declaring) || declaration.getTypeParameters().length > 0 || !hasTypeParameters(declaring)
-                || !usesClassTypeVariable(declaration)) {
+        if (!eventBindings.rawDerived.contains(declaring) || declaration.getTypeParameters().length > 0) {
             return resolved;
         }
         final Method concrete = inheritedMethod(subscriberClass, declaration);
@@ -1270,44 +1255,6 @@ public final class EventBus {
             return targetResolved;
         }
         return resolved;
-    }
-
-    private static boolean usesClassTypeVariable(final Method declaration) {
-        try {
-            return containsClassTypeVariable(declaration.getGenericParameterTypes()[0], declaration);
-        } catch (final TypeNotPresentException e) {
-            return false;
-        }
-    }
-
-    private static boolean containsClassTypeVariable(final Type type, final Method declaration) {
-        if (type instanceof TypeVariable<?> variable) {
-            return !declaration.equals(variable.getGenericDeclaration());
-        }
-        if (type instanceof GenericArrayType array) {
-            return containsClassTypeVariable(array.getGenericComponentType(), declaration);
-        }
-        if (type instanceof ParameterizedType parameterized) {
-            for (final Type arg : parameterized.getActualTypeArguments()) {
-                if (containsClassTypeVariable(arg, declaration)) {
-                    return true;
-                }
-            }
-            return parameterized.getOwnerType() != null && containsClassTypeVariable(parameterized.getOwnerType(), declaration);
-        }
-        if (type instanceof WildcardType wildcard) {
-            for (final Type bound : wildcard.getUpperBounds()) {
-                if (containsClassTypeVariable(bound, declaration)) {
-                    return true;
-                }
-            }
-            for (final Type bound : wildcard.getLowerBounds()) {
-                if (containsClassTypeVariable(bound, declaration)) {
-                    return true;
-                }
-            }
-        }
-        return false;
     }
 
     private static boolean isStrictlyWider(final ResolvedType candidate, final ResolvedType current) {
@@ -1348,35 +1295,25 @@ public final class EventBus {
     }
 
     /**
-     * Picks an already publicly accessible {@link Method} for reflective dispatch when the annotated declaration
-     * sits on a non-public class (for example a public subclass's visibility bridge or an exported superinterface),
-     * avoiding unnecessary {@code setAccessible(true)} failures in exports-only JPMS modules.
+     * Picks an already publicly accessible {@link Method} for reflective dispatch when the annotated declaration sits
+     * on a non-public class: a visibility bridge in a public subclass, or a public superclass or interface method that
+     * the handler implements. All of them have the handler's signature, so a virtual call reaches the same body, and
+     * modules that only export the package need not open it for {@code setAccessible(true)}.
      */
-    private static Method resolveInvocableMethod(final Class<?> subscriberClass, final Method declaration,
-            final Map<Class<?>, Map<TypeVariable<?>, Type>> supertypes, final boolean isProxy) {
-        if (isProxy || isPubliclyAccessible(declaration)) {
+    private static Method resolveInvocableMethod(final Class<?> subscriberClass, final Method declaration, final HandlerSignature signature,
+            final InterfaceSignatures interfaceSignatures, final Set<Class<?>> supertypes) {
+        if (isPubliclyAccessible(declaration)) {
             return declaration;
         }
-
-        final Method inherited = inheritedMethod(subscriberClass, declaration);
-        if (isPubliclyAccessible(inherited)) {
-            return inherited;
-        }
-
-        final String name = declaration.getName();
-        final Class<?> paramType = declaration.getParameterTypes()[0];
-        for (final Class<?> supertype : supertypes.keySet()) {
-            if (!supertype.isInterface()) {
-                continue;
-            }
+        for (final Class<?> supertype : supertypes) {
             for (final Method candidate : supertype.getDeclaredMethods()) {
-                if (candidate.getName().equals(name) && candidate.getParameterCount() == 1 && !Modifier.isStatic(candidate.getModifiers())
-                        && candidate.getParameterTypes()[0] == paramType && isPubliclyAccessible(candidate)) {
+                if (candidate.getName().equals(signature.name) && candidate.getParameterCount() == 1 && !Modifier.isStatic(candidate.getModifiers())
+                        && isPubliclyAccessible(candidate)
+                        && handlerSignature(subscriberClass, candidate, candidate.getParameterTypes()[0], interfaceSignatures).equals(signature)) {
                     return candidate;
                 }
             }
         }
-
         return declaration;
     }
 
@@ -1385,14 +1322,7 @@ public final class EventBus {
             return false;
         }
         final Class<?> declaring = method.getDeclaringClass();
-        try {
-            for (Class<?> current = declaring; current != null; current = current.getEnclosingClass()) {
-                if (!Modifier.isPublic(current.getModifiers())) {
-                    return false;
-                }
-            }
-        } catch (final IncompatibleClassChangeError | NoClassDefFoundError e) {
-            // A nested class loaded in a child ClassLoader without its outer class can disagree on InnerClasses.
+        if (!Modifier.isPublic(declaring.getModifiers())) {
             return false;
         }
         return declaring.getModule().isExported(declaring.getPackageName(), EventBus.class.getModule());
@@ -1409,7 +1339,9 @@ public final class EventBus {
         if (interfaceSignatures != null) {
             return interfaceSignatures.representative(new HandlerSignature(declaration.getName(), erasedType));
         }
-        if (declaration.getDeclaringClass() == subscriberClass) {
+        // resolveInvocableMethod also asks about bridges. One declared by the subscriber class itself stands for its target:
+        // it can be the only public entry to a final method that the class inherits from a non-public one.
+        if (declaration.getDeclaringClass() == subscriberClass && !declaration.isBridge()) {
             return new HandlerSignature(declaration.getName(), erasedType);
         }
 
@@ -1458,7 +1390,7 @@ public final class EventBus {
                     }
                     try {
                         // The raw type may also be supplied by a contract such as Subscriber<List>.
-                        if (signatureType(method.getGenericParameterTypes()[0], contractBindings, method, null) instanceof Class<?> parameter) {
+                        if (signatureType(genericParameter(method), contractBindings, method, null) instanceof Class<?> parameter) {
                             rawDeclarations.add(new HandlerSignature(method.getName(), parameter));
                         }
                     } catch (final TypeNotPresentException ignored) {
@@ -1594,8 +1526,7 @@ public final class EventBus {
                 final Class<?> param = implementation.getParameterTypes()[0];
                 if (param != erasedType && erasedType.isAssignableFrom(param)) {
                     if (uniqueNarrower != null && uniqueNarrower.getParameterTypes()[0] != param) {
-                        uniqueNarrower = null;
-                        break;
+                        return method;
                     }
                     if (uniqueNarrower == null) {
                         uniqueNarrower = implementation;
@@ -1606,7 +1537,24 @@ public final class EventBus {
                 return uniqueNarrower;
             }
         }
-        return method;
+        // Kotlin and Scala compile a callback bound to Int, Long, ... as on(int) and unbox in the bridge, which javac
+        // never does. Without this step that callback and its inherited contract became two handlers. It comes last so
+        // that an unrelated on(int) overload in a Java class cannot win over the implementation taking the wrapper.
+        // Known limitation: a Kotlin class with both on(int) and on(Integer) looks exactly like that Java class, so its
+        // on(int) is still delivered twice. Guessing the other way would lose events of the Java class instead.
+        Method unboxing = null;
+        for (final Method implementation : implementations) {
+            final Class<?> param = implementation.getParameterTypes()[0];
+            if (param.isPrimitive() && erasure.isAssignableFrom(wrapIfPrimitive(param))) {
+                if (unboxing != null && unboxing.getParameterTypes()[0] != param) {
+                    return method; // Scala erases Subscriber[Int] to Subscriber<Object>, so overloads are ambiguous.
+                }
+                if (unboxing == null) {
+                    unboxing = implementation;
+                }
+            }
+        }
+        return unboxing == null ? method : unboxing;
     }
 
     // A public override can widen access. Its non-public ancestor explains the bridge even
@@ -1655,7 +1603,7 @@ public final class EventBus {
 
     private static Type signatureParameter(final Method method, final Map<TypeVariable<?>, Type> bindings) {
         try {
-            final Type parameter = signatureType(method.getGenericParameterTypes()[0], bindings, method, null);
+            final Type parameter = signatureType(genericParameter(method), bindings, method, null);
             return parameter instanceof TypeVariable<?> || parameter instanceof MethodTypeVariableSignature ? eventType(parameter, bindings) : parameter;
         } catch (final TypeNotPresentException e) {
             return method.getParameterTypes()[0];
@@ -1708,20 +1656,30 @@ public final class EventBus {
             return component instanceof Class<?> clazz ? clazz.arrayType() : new ArraySignature(component);
         }
         if (type instanceof WildcardType wildcard) {
-            final Type[] lower = wildcard.getLowerBounds();
-            return new WildcardSignature(lower.length > 0,
-                    signatureType(lower.length > 0 ? lower[0] : wildcard.getUpperBounds()[0], bindings, method, resolvingMethodVars), null);
+            try {
+                final Type[] lower = genericInfo(wildcard::getLowerBounds);
+                return new WildcardSignature(lower.length > 0,
+                        signatureType(lower.length > 0 ? lower[0] : upperBound(wildcard), bindings, method, resolvingMethodVars), null);
+            } catch (final TypeNotPresentException e) {
+                // Unlike other type arguments, wildcard bounds load only when they are read. The signature then still
+                // identifies the raw type, so an unloadable bound must not fail the registration.
+                return new WildcardSignature(false, Object.class, null);
+            }
         }
         return type;
     }
 
-    /** Resolved event parameter type plus optional extra intersection bounds (null in the common single-bound case). */
-    private static final class ResolvedType {
+    /**
+     * Resolved event parameter type plus optional extra intersection bounds (null in the common single-bound case).
+     * Also serves as the binding of a type variable that carries such extra bounds.
+     */
+    private static final class ResolvedType implements Type {
         final Class<?> primary;
         final Class<?>[] additionalBounds;
 
         ResolvedType(final Class<?> primary, final Class<?>[] additionalBounds) {
-            this.primary = primary;
+            // Events are always objects. A Kotlin on(int) and an inherited on(Integer) must compare as the same type.
+            this.primary = wrapIfPrimitive(primary);
             this.additionalBounds = additionalBounds;
         }
 
@@ -1734,10 +1692,6 @@ public final class EventBus {
         public int hashCode() {
             return 31 * primary.hashCode() + Arrays.hashCode(additionalBounds);
         }
-    }
-
-    /** Represents a captured wildcard or multi-bound type binding carrying secondary interface bounds. */
-    private record IntersectionBinding(Class<?> primary, Class<?>[] additionalBounds) implements Type {
     }
 
     /**
@@ -1841,16 +1795,6 @@ public final class EventBus {
                     + second.primary.getTypeName());
         }
 
-        Class<?> representativePrimary() {
-            if (!concretes.isEmpty()) {
-                return concretes.iterator().next().primary;
-            }
-            if (!rawConstraints.isEmpty()) {
-                return rawConstraints.iterator().next().primary;
-            }
-            return Object.class;
-        }
-
         @Override
         public boolean equals(final Object obj) {
             return this == obj || (obj instanceof BindingAccumulator other && declaringType == other.declaringType && concretes.equals(other.concretes)
@@ -1868,11 +1812,11 @@ public final class EventBus {
         if (!bindings.isEmpty()) {
             final Type genericParam;
             try {
-                genericParam = member.getGenericParameterTypes()[0];
+                genericParam = genericParameter(member);
             } catch (final TypeNotPresentException ignored) {
                 return new ResolvedType(erasedType, null);
             }
-            final DegradedBinding degraded = findDegraded(genericParam, bindings, null);
+            final TypeNotPresentException degraded = degradedCause(findDeferred(genericParam, bindings));
             if (degraded != null) {
                 // getGenericInterfaces()/Superclass threw TypeNotPresentException on an unrelated sibling, erasing
                 // this handler's type argument (directly or through multi-hop interfaces like Mid<T> -> Subscriber<T>).
@@ -1897,7 +1841,7 @@ public final class EventBus {
                         }
                     }
                 }
-                throw degraded.cause;
+                throw degraded;
             }
         }
         return resolvedParameter(member, erasedType, bindings);
@@ -1908,43 +1852,18 @@ public final class EventBus {
             return false;
         }
         try {
-            return findDegraded(method.getGenericParameterTypes()[0], bindings, null) != null;
+            return degradedCause(findDeferred(genericParameter(method), bindings)) != null;
         } catch (final TypeNotPresentException ignored) {
             return false;
         }
     }
 
-    private static DegradedBinding findDegraded(final Type type, final Map<TypeVariable<?>, Type> bindings, Set<TypeVariable<?>> visiting) {
-        if (type instanceof DegradedBinding degraded) {
-            return degraded;
+    /** Returns why the type arguments behind a {@link #findDeferred} result were lost, or {@code null} if they were not. */
+    private static TypeNotPresentException degradedCause(final Type deferred) {
+        if (deferred instanceof DegradedBinding degraded) {
+            return degraded.cause;
         }
-        if (type instanceof BindingAccumulator accumulator) {
-            return accumulator.degradedCause != null ? new DegradedBinding(accumulator.degradedCause) : null;
-        }
-        if (type instanceof GenericArrayType array) {
-            return findDegraded(array.getGenericComponentType(), bindings, visiting);
-        }
-        if (type instanceof TypeVariable<?> variable) {
-            final Type resolved = bindings.get(variable);
-            if (resolved != null) {
-                return findDegraded(resolved, Map.of(), visiting);
-            }
-            if (visiting == null) {
-                visiting = new HashSet<>();
-            }
-            if (!visiting.add(variable)) {
-                return null;
-            }
-            for (final Type bound : variableBounds(variable)) {
-                final DegradedBinding degraded = findDegraded(bound, bindings, visiting);
-                if (degraded != null) {
-                    return degraded;
-                }
-            }
-        } else if (type instanceof WildcardType wildcard) {
-            return findDegraded(wildcard.getUpperBounds()[0], bindings, visiting);
-        }
-        return null;
+        return deferred instanceof BindingAccumulator accumulator ? accumulator.degradedCause : null;
     }
 
     private static Method findUniqueNarrowerOverride(final Class<?> subscriberClass, final String name, final Class<?> erasedType) {
@@ -1980,7 +1899,11 @@ public final class EventBus {
         }
 
         try {
-            return resolveEvaluatedType(member.getGenericParameterTypes()[0], bindings);
+            final ResolvedType resolved = resolveType(genericParameter(member), bindings);
+            // A type variable whose bound cannot be loaded resolves to Object, but the descriptor still has the erasure.
+            // Without it, a method taking a List would be offered every event and fail with an argument type mismatch.
+            final ResolvedType erased = new ResolvedType(erasedType, null);
+            return satisfies(resolved, erased) ? resolved : erased;
         } catch (final TypeNotPresentException e) {
             // A parameter such as List<OptionalType> can have an unavailable type argument.
             // The raw List class is still sufficient for routing.
@@ -1988,106 +1911,43 @@ public final class EventBus {
         }
     }
 
-    /** Evaluates any accumulated proxy bindings along {@code genericType} before building the final {@link ResolvedType}. */
-    private static ResolvedType resolveEvaluatedType(final Type genericType, final Map<TypeVariable<?>, Type> bindings) {
-        evaluateAccumulators(genericType, bindings, null);
-        return resolveType(genericType, bindings, true);
-    }
-
-    private static void evaluateAccumulators(final Type type, final Map<TypeVariable<?>, Type> bindings, Set<TypeVariable<?>> visiting) {
-        if (type instanceof BindingAccumulator accumulator) {
-            accumulator.evaluate();
-            return;
-        }
-        if (type instanceof GenericArrayType array) {
-            evaluateAccumulators(array.getGenericComponentType(), bindings, visiting);
-            return;
-        }
-        if (type instanceof TypeVariable<?> variable) {
-            final Type resolved = bindings.get(variable);
-            if (resolved != null) {
-                evaluateAccumulators(resolved, Map.of(), visiting);
-                return;
-            }
-            if (visiting == null) {
-                visiting = new HashSet<>();
-            }
-            if (!visiting.add(variable)) {
-                return;
-            }
-            for (final Type bound : variableBounds(variable)) {
-                evaluateAccumulators(bound, bindings, visiting);
-            }
-        } else if (type instanceof WildcardType wildcard) {
-            evaluateAccumulators(wildcard.getUpperBounds()[0], bindings, visiting);
-        }
-    }
-
     private static ResolvedType resolveType(final Type genericType, final Map<TypeVariable<?>, Type> bindings) {
-        return resolveType(genericType, bindings, false);
-    }
-
-    private static ResolvedType resolveType(final Type genericType, final Map<TypeVariable<?>, Type> bindings, final boolean evaluate) {
-        final Class<?> primary = eventType(genericType, bindings, null, evaluate);
+        final Class<?> primary = eventType(genericType, bindings);
         final List<Class<?>> extra = new ArrayList<>(0);
-        collectAdditionalBounds(genericType, bindings, primary, extra, null, evaluate);
+        collectAdditionalBounds(genericType, bindings, primary, extra);
         return new ResolvedType(primary, extra.isEmpty() ? null : extra.toArray(Class<?>[]::new));
     }
 
-    private static void collectAdditionalBounds(final Type type, final Map<TypeVariable<?>, Type> bindings, final Class<?> primary, final List<Class<?>> extra,
-            Set<TypeVariable<?>> visiting, final boolean evaluate) {
+    private static void collectAdditionalBounds(final Type type, final Map<TypeVariable<?>, Type> bindings, final Class<?> primary,
+            final List<Class<?>> extra) {
         if (type instanceof BindingAccumulator accumulator) {
-            if (evaluate) {
-                final ResolvedType evaluated = accumulator.evaluate();
-                addAdditionalBound(evaluated.primary, primary, extra);
-                if (evaluated.additionalBounds != null) {
-                    for (final Class<?> bound : evaluated.additionalBounds) {
-                        addAdditionalBound(bound, primary, extra);
-                    }
+            collectAdditionalBounds(accumulator.evaluate(), bindings, primary, extra);
+        } else if (type instanceof ResolvedType resolved) {
+            addAdditionalBound(resolved.primary, primary, extra);
+            if (resolved.additionalBounds != null) {
+                for (final Class<?> bound : resolved.additionalBounds) {
+                    addAdditionalBound(bound, primary, extra);
                 }
             }
-            return;
-        }
-        if (type instanceof IntersectionBinding intersection) {
-            addAdditionalBound(intersection.primary, primary, extra);
-            for (final Class<?> bound : intersection.additionalBounds) {
-                addAdditionalBound(bound, primary, extra);
+        } else if (type instanceof GenericArrayType array) {
+            final List<Class<?>> componentExtra = new ArrayList<>(0);
+            collectAdditionalBounds(array.getGenericComponentType(), bindings, primary.getComponentType(), componentExtra);
+            for (final Class<?> componentBound : componentExtra) {
+                addAdditionalBound(componentBound.arrayType(), primary, extra);
             }
-            return;
-        }
-        if (type instanceof GenericArrayType array) {
-            final Class<?> componentPrimary = primary.getComponentType();
-            if (componentPrimary != null) {
-                final List<Class<?>> componentExtra = new ArrayList<>(0);
-                collectAdditionalBounds(array.getGenericComponentType(), bindings, componentPrimary, componentExtra, visiting, evaluate);
-                for (final Class<?> componentBound : componentExtra) {
-                    addAdditionalBound(componentBound.arrayType(), primary, extra);
-                }
-            }
-            return;
-        }
-        if (type instanceof TypeVariable<?> variable) {
+        } else if (type instanceof TypeVariable<?> variable) {
             final Type resolved = bindings.get(variable);
             if (resolved != null) {
-                collectAdditionalBounds(resolved, Map.of(), primary, extra, visiting, evaluate);
-                return;
-            }
-            if (visiting == null) {
-                visiting = new HashSet<>();
-            }
-            if (!visiting.add(variable)) {
+                collectAdditionalBounds(resolved, Map.of(), primary, extra);
                 return;
             }
             final Type[] bounds = variableBounds(variable);
-            for (int i = 0; i < bounds.length; i++) {
-                final Type bound = bounds[i];
-                if (i > 0) {
-                    addAdditionalBound(eventType(bound, bindings, null, evaluate), primary, extra);
-                }
-                collectAdditionalBounds(bound, bindings, primary, extra, visiting, evaluate);
+            collectAdditionalBounds(bounds[0], bindings, primary, extra);
+            for (int i = 1; i < bounds.length; i++) {
+                addAdditionalBound(eventType(bounds[i], bindings), primary, extra);
             }
         } else if (type instanceof WildcardType wildcard) {
-            collectAdditionalBounds(wildcard.getUpperBounds()[0], bindings, primary, extra, visiting, evaluate);
+            collectAdditionalBounds(upperBound(wildcard), bindings, primary, extra);
         }
     }
 
@@ -2121,7 +1981,7 @@ public final class EventBus {
                 }
             }
             if (!overridden) {
-                if (selected != null && (!selected.resolvedType.equals(candidate.resolvedType)
+                if (selected != null && (!equivalentType(selected.resolvedType, candidate.resolvedType)
                         || !equivalentSubscribe(selected.method.getAnnotation(Subscribe.class), candidate.method.getAnnotation(Subscribe.class)))) {
                     throw new IllegalArgumentException(
                             "Conflicting @Subscribe declarations: " + selected.method + " (" + selected.resolvedType.primary.getTypeName() + ") and "
@@ -2169,8 +2029,8 @@ public final class EventBus {
                 if (ownVariables.length == 0) {
                     return;
                 }
-                final Map<TypeVariable<?>, Type> candidate = new HashMap<>(inherited);
-                bindTypeParameters(parameterizedType, candidate, forSignature);
+                final Map<TypeVariable<?>, Type> candidate = new HashMap<>();
+                bindTypeParameters(parameterizedType, inherited, candidate, forSignature);
                 final Map<TypeVariable<?>, Type> existing = result.map.get(rawType);
                 final boolean existingUnbound = !existing.containsKey(ownVariables[0]);
 
@@ -2256,15 +2116,17 @@ public final class EventBus {
         final boolean nextFromRaw = fromRaw || isRawSupertype;
         final Map<TypeVariable<?>, Type> bindings;
         if (type instanceof ParameterizedType parameterizedType) {
-            bindings = new HashMap<>(inherited);
-            bindTypeParameters(parameterizedType, bindings, forSignature);
+            bindings = new HashMap<>();
+            bindTypeParameters(parameterizedType, inherited, bindings, forSignature);
         } else if (!forSignature && degraded != null && hasTypeParameters(rawType)) {
             // Bind lost type variables to DegradedBinding so multi-hop chains (e.g. Mid<T> -> Subscriber<T>)
             // retain degraded provenance instead of silently resolving to Object.
-            bindings = new HashMap<>(inherited);
+            bindings = new HashMap<>();
             bindDegradedVariables(rawType, bindings, new DegradedBinding(degraded));
         } else {
-            bindings = erase ? Map.of() : inherited;
+            // A plain class either has no variables in scope or is raw. A raw inner class must not pick up the
+            // subclass's binding of a shared owner variable: its members are erased (JLS 4.8).
+            bindings = Map.of();
         }
         result.map.put(rawType, bindings);
         if (nextFromRaw) {
@@ -2279,10 +2141,7 @@ public final class EventBus {
                 for (final TypeVariable<?> variable : current.getTypeParameters()) {
                     bindings.put(variable, sentinel);
                 }
-                if (Modifier.isStatic(current.getModifiers())) {
-                    break;
-                }
-                current = current.getEnclosingClass();
+                current = Modifier.isStatic(current.getModifiers()) ? null : current.getDeclaringClass();
             }
         } catch (final IncompatibleClassChangeError | NoClassDefFoundError ignored) {
             // A nested class loaded without its outer class in a child loader cannot resolve enclosing metadata.
@@ -2316,7 +2175,7 @@ public final class EventBus {
             superType = rawType.getSuperclass();
         } else {
             try {
-                superType = rawType.getGenericSuperclass();
+                superType = genericInfo(rawType::getGenericSuperclass);
             } catch (final TypeNotPresentException e) {
                 superType = rawType.getSuperclass();
                 superDegraded = e;
@@ -2331,7 +2190,7 @@ public final class EventBus {
             interfaces = rawType.getInterfaces();
         } else {
             try {
-                interfaces = rawType.getGenericInterfaces();
+                interfaces = genericInfo(rawType::getGenericInterfaces);
             } catch (final TypeNotPresentException e) {
                 interfaces = rawType.getInterfaces();
                 ifaceDegraded = e;
@@ -2351,26 +2210,19 @@ public final class EventBus {
         }
     }
 
+    /** Returns whether a bare reference to {@code type} is raw: the class itself, or an owner it could be qualified by, is generic. */
     private static boolean hasTypeParameters(final Class<?> type) {
         try {
-            for (Class<?> current = type; current != null;) {
+            // getDeclaringClass() is null for local and anonymous classes. No type arguments can be supplied for
+            // their enclosing class, so a generic one does not make their simple name raw. Treating it as raw
+            // erased the supertypes of such classes and registered one override as two handlers.
+            for (Class<?> current = type; current != null; current = Modifier.isStatic(current.getModifiers()) ? null : current.getDeclaringClass()) {
                 if (current.getTypeParameters().length > 0) {
                     return true;
                 }
-                if (Modifier.isStatic(current.getModifiers())) {
-                    return false;
-                }
-                if (current.isLocalClass() || current.isAnonymousClass()) {
-                    final Method enclosingMethod = current.getEnclosingMethod();
-                    if (enclosingMethod != null && Modifier.isStatic(enclosingMethod.getModifiers())) {
-                        return false;
-                    }
-                }
-                current = current.getEnclosingClass();
             }
         } catch (final IncompatibleClassChangeError | NoClassDefFoundError e) {
             // A nested class loaded without its outer class in a child loader cannot resolve enclosing metadata.
-            return false;
         }
         return false;
     }
@@ -2423,26 +2275,22 @@ public final class EventBus {
         return false;
     }
 
-    private static void bindTypeParameters(final ParameterizedType type, final Map<TypeVariable<?>, Type> bindings, final boolean forSignature) {
+    private static void bindTypeParameters(final ParameterizedType type, final Map<TypeVariable<?>, Type> inherited, final Map<TypeVariable<?>, Type> bindings,
+            final boolean forSignature) {
+        // Arguments are always resolved in the incoming context, never in the map being filled: an owner or
+        // superclass can swap the same variables (for example Outer<B, A>.Base<A>).
+        if (type.getOwnerType() instanceof ParameterizedType owner) {
+            bindTypeParameters(owner, inherited, bindings, forSignature);
+        }
         final TypeVariable<?>[] variables = ((Class<?>) type.getRawType()).getTypeParameters();
         final Type[] arguments = type.getActualTypeArguments();
-        // Resolve in the incoming lexical context before rebinding an owner or superclass
-        // that swaps the same variables (for example Outer<B, A>.Base<A>).
-        final Type[] resolved = new Type[variables.length];
         boolean hasWildcard = false;
         for (int i = 0; i < variables.length; i++) {
-            resolved[i] = forSignature ? signatureType(arguments[i], bindings, null, null) : eventBinding(arguments[i], bindings);
+            final Type resolved = forSignature ? signatureType(arguments[i], inherited, null, null) : eventBinding(arguments[i], inherited);
             hasWildcard |= arguments[i] instanceof WildcardType;
-        }
-        if (type.getOwnerType() instanceof ParameterizedType owner) {
-            bindTypeParameters(owner, bindings, forSignature);
-        }
-        for (int i = 0; i < variables.length; i++) {
-            // Avoid inserting trivial self-bindings (e.g. A -> A from Outer<A>.Base<A> under forSignature=true).
-            if (variables[i].equals(resolved[i])) {
-                bindings.remove(variables[i]);
-            } else {
-                bindings.put(variables[i], resolved[i]);
+            // Leave trivial self-bindings (e.g. A -> A from Outer<A>.Base<A> for signatures) unbound.
+            if (!variables[i].equals(resolved)) {
+                bindings.put(variables[i], resolved);
             }
         }
 
@@ -2491,30 +2339,19 @@ public final class EventBus {
         }
         final ResolvedType existing = resolveType(current, Map.of());
         Class<?> primary = existing.primary;
-        final List<Class<?>> extra = new ArrayList<>(existing.additionalBounds == null ? 0 : existing.additionalBounds.length);
-        if (existing.additionalBounds != null) {
-            for (final Class<?> b : existing.additionalBounds) {
-                addAdditionalBound(b, primary, extra);
-            }
-        }
+        final List<Class<?>> extra = new ArrayList<>(existing.additionalBounds == null ? List.of() : Arrays.asList(existing.additionalBounds));
 
         for (final Type declared : declaredBounds) {
-            final DegradedBinding degraded = findDegraded(declared, bindings, null);
-            if (degraded != null) {
-                return degraded;
-            }
-            final BindingAccumulator accumulator = findAccumulator(declared, bindings, null);
-            if (accumulator != null) {
-                return accumulator;
+            final Type deferred = findDeferred(declared, bindings);
+            if (deferred != null) {
+                return deferred;
             }
             final ResolvedType declaredResolved = resolveType(declared, bindings);
             final Class<?> declaredPrimary = declaredResolved.primary;
             if (primary.isAssignableFrom(declaredPrimary)) {
-                if (primary != declaredPrimary) {
-                    primary = declaredPrimary;
-                    extra.removeIf(b -> b.isAssignableFrom(declaredPrimary));
-                }
-            } else if (!declaredPrimary.isAssignableFrom(primary)) {
+                primary = declaredPrimary;
+                extra.removeIf(b -> b.isAssignableFrom(declaredPrimary));
+            } else {
                 addAdditionalBound(declaredPrimary, primary, extra);
             }
             if (declaredResolved.additionalBounds != null) {
@@ -2523,39 +2360,61 @@ public final class EventBus {
                 }
             }
         }
-
-        if (extra.isEmpty()) {
-            return primary;
-        }
-        final Class<?>[] boundsArray = extra.toArray(Class<?>[]::new);
-        if (current instanceof IntersectionBinding existingBinding && existingBinding.primary == primary
-                && Arrays.equals(existingBinding.additionalBounds, boundsArray)) {
-            return current;
-        }
-        return new IntersectionBinding(primary, boundsArray);
+        return extra.isEmpty() ? primary : new ResolvedType(primary, extra.toArray(Class<?>[]::new));
     }
 
     private static Type eventBinding(final Type argument, final Map<TypeVariable<?>, Type> bindings) {
-        final BindingAccumulator accumulator = findAccumulator(argument, bindings, null);
-        if (accumulator != null) {
-            return accumulator;
+        final Type deferred = findDeferred(argument, bindings);
+        if (deferred != null) {
+            return deferred;
         }
-        final DegradedBinding degraded = findDegraded(argument, bindings, null);
-        if (degraded != null) {
-            return degraded;
+        final TypeNotPresentException missing = missingBound(argument, bindings);
+        if (missing != null) {
+            // Binding Subscriber<T> to Object here would offer the handler every event. As when the type arguments
+            // themselves are lost, use the overriding method's parameter instead, or fail the registration.
+            return new DegradedBinding(missing);
         }
         final ResolvedType resolved = resolveType(argument, bindings);
-        return resolved.additionalBounds == null ? resolved.primary : new IntersectionBinding(resolved.primary, resolved.additionalBounds);
+        return resolved.additionalBounds == null ? resolved.primary : resolved;
     }
 
-    private static BindingAccumulator findAccumulator(final Type type, final Map<TypeVariable<?>, Type> bindings, Set<TypeVariable<?>> visiting) {
-        if (type instanceof BindingAccumulator accumulator) {
-            return accumulator;
+    /**
+     * Returns why the bounds of the unbound type variable behind {@code type} cannot be loaded, or {@code null}.
+     * One unloadable bound hides all of them, including a loadable class such as the {@code Number} in
+     * {@code T extends Number & Optional}.
+     */
+    private static TypeNotPresentException missingBound(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        if (type instanceof GenericArrayType array) {
+            return missingBound(array.getGenericComponentType(), bindings);
+        }
+        if (type instanceof WildcardType wildcard) {
+            return missingBound(upperBound(wildcard), bindings);
+        }
+        if (type instanceof TypeVariable<?> variable && !bindings.containsKey(variable)) {
+            final Type first;
+            try {
+                first = genericInfo(variable::getBounds)[0];
+            } catch (final TypeNotPresentException e) {
+                return e;
+            }
+            return missingBound(first, bindings);
+        }
+        return null;
+    }
+
+    /**
+     * Returns the {@link BindingAccumulator} or {@link DegradedBinding} that {@code type} depends on, or {@code null}.
+     * At most one exists: a wildcard has a single upper bound, a variable bounded by another variable has no further
+     * bounds (JLS 4.4), and class or parameterized bounds end the search. The same rule excludes cyclic variables.
+     */
+    private static Type findDeferred(final Type type, final Map<TypeVariable<?>, Type> bindings) {
+        if (type instanceof BindingAccumulator || type instanceof DegradedBinding) {
+            return type;
         }
         if (type instanceof GenericArrayType array) {
-            final BindingAccumulator component = findAccumulator(array.getGenericComponentType(), bindings, visiting);
-            if (component == null) {
-                return null;
+            final Type deferred = findDeferred(array.getGenericComponentType(), bindings);
+            if (!(deferred instanceof BindingAccumulator component)) {
+                return deferred;
             }
             // Lift an accumulated component type into an accumulated array type so multi-hop T[] preserves all constraints.
             final BindingAccumulator lifted = new BindingAccumulator(component.declaringType);
@@ -2570,25 +2429,10 @@ public final class EventBus {
         }
         if (type instanceof TypeVariable<?> variable) {
             final Type resolved = bindings.get(variable);
-            if (resolved != null) {
-                return findAccumulator(resolved, Map.of(), visiting);
-            }
-            if (visiting == null) {
-                visiting = new HashSet<>();
-            }
-            if (!visiting.add(variable)) {
-                return null;
-            }
-            for (final Type bound : variableBounds(variable)) {
-                final BindingAccumulator found = findAccumulator(bound, bindings, visiting);
-                if (found != null) {
-                    return found;
-                }
-            }
-        } else if (type instanceof WildcardType wildcard) {
-            return findAccumulator(wildcard.getUpperBounds()[0], bindings, visiting);
+            // Only the first bound can be a type variable; see above.
+            return resolved != null ? findDeferred(resolved, Map.of()) : findDeferred(variableBounds(variable)[0], bindings);
         }
-        return null;
+        return type instanceof WildcardType wildcard ? findDeferred(upperBound(wildcard), bindings) : null;
     }
 
     private static ResolvedType arrayOf(final ResolvedType component) {
@@ -2602,27 +2446,47 @@ public final class EventBus {
         return new ResolvedType(component.primary.arrayType(), arrayBounds);
     }
 
+    /** Returns the generic type of the only parameter, or throws {@link TypeNotPresentException} if it cannot be loaded. */
+    private static Type genericParameter(final Method method) {
+        return genericInfo(method::getGenericParameterTypes)[0];
+    }
+
+    /**
+     * Reads generic metadata. A type argument that exists but whose own supertype is missing (an application class
+     * extending an optional library's class) fails with {@link NoClassDefFoundError}. Report it like a missing
+     * argument so that every caller applies the same fallback to both.
+     */
+    private static <R> R genericInfo(final Supplier<R> lookup) {
+        try {
+            return lookup.get();
+        } catch (final NoClassDefFoundError e) {
+            throw new TypeNotPresentException(e.getMessage(), e);
+        }
+    }
+
+    /** Returns the single upper bound of a wildcard, or throws {@link TypeNotPresentException} if it cannot be loaded. */
+    private static Type upperBound(final WildcardType wildcard) {
+        return genericInfo(wildcard::getUpperBounds)[0];
+    }
+
+    /** Returns the declared bounds, or {@code Object} if they cannot be loaded; see {@link #missingBound}. */
     private static Type[] variableBounds(final TypeVariable<?> variable) {
         try {
-            return variable.getBounds();
+            return genericInfo(variable::getBounds);
         } catch (final TypeNotPresentException e) {
             return new Type[] { Object.class };
         }
     }
 
     private static Class<?> eventType(final Type type, final Map<TypeVariable<?>, Type> bindings) {
-        return eventType(type, bindings, null, false);
-    }
-
-    private static Class<?> eventType(final Type type, final Map<TypeVariable<?>, Type> bindings, Set<TypeVariable<?>> resolving, final boolean evaluate) {
         if (type instanceof Class<?> clazz) {
             return clazz;
         }
-        if (type instanceof IntersectionBinding intersection) {
-            return intersection.primary;
+        if (type instanceof ResolvedType resolved) {
+            return resolved.primary;
         }
         if (type instanceof BindingAccumulator accumulator) {
-            return evaluate ? accumulator.evaluate().primary : accumulator.representativePrimary();
+            return accumulator.evaluate().primary;
         }
         if (type instanceof DegradedBinding) {
             return Object.class;
@@ -2631,16 +2495,16 @@ public final class EventBus {
             return parameterized.rawType;
         }
         if (type instanceof ArraySignature array) {
-            return eventType(array.component, bindings, resolving, evaluate).arrayType();
+            return eventType(array.component, bindings).arrayType();
         }
         if (type instanceof WildcardSignature wildcard) {
             if (wildcard.upperBound != null) {
                 return wildcard.upperBound;
             }
-            return wildcard.lowerBounded ? Object.class : eventType(wildcard.bound, bindings, resolving, evaluate);
+            return wildcard.lowerBounded ? Object.class : eventType(wildcard.bound, bindings);
         }
         if (type instanceof MethodTypeVariableSignature methodVar) {
-            return eventType(methodVar.bounds.getFirst(), bindings, resolving, evaluate);
+            return eventType(methodVar.bounds.getFirst(), bindings);
         }
         if (type instanceof MethodTypeVariableRef) {
             return Object.class;
@@ -2649,28 +2513,17 @@ public final class EventBus {
             return (Class<?>) parameterizedType.getRawType();
         }
         if (type instanceof GenericArrayType arrayType) {
-            return eventType(arrayType.getGenericComponentType(), bindings, resolving, evaluate).arrayType();
+            return eventType(arrayType.getGenericComponentType(), bindings).arrayType();
         }
         if (type instanceof TypeVariable<?> variable) {
             final Type resolved = bindings.get(variable);
-            if (resolved instanceof Class<?> clazz) {
-                return clazz;
-            }
-            if (resolved != null) {
-                // Binding values were already substituted in the root scope; resolve against Map.of()
-                // so a swapped enclosing owner (e.g. Outer<B, A>.Base<A>) cannot loop or hijack the variable.
-                return eventType(resolved, Map.of(), resolving, evaluate);
-            }
-            if (resolving == null) {
-                resolving = new HashSet<>();
-            }
-            if (resolving.add(variable)) {
-                // A method bound such as <B extends A> can lead to a specialized class variable.
-                return eventType(variableBounds(variable)[0], bindings, resolving, evaluate);
-            }
+            // Binding values were already substituted in the root scope; resolve them against Map.of() so a swapped
+            // enclosing owner (e.g. Outer<B, A>.Base<A>) cannot loop or hijack the variable. Otherwise follow the
+            // bound: a method bound such as <B extends A> can lead to a specialized class variable.
+            return resolved != null ? eventType(resolved, Map.of()) : eventType(variableBounds(variable)[0], bindings);
         }
         if (type instanceof WildcardType wildcard) {
-            return eventType(wildcard.getUpperBounds()[0], bindings, resolving, evaluate);
+            return eventType(upperBound(wildcard), bindings);
         }
         return Object.class;
     }
@@ -2694,7 +2547,7 @@ public final class EventBus {
      *         or has an unannotated {@link Subscriber#on(Object)} resolving to {@code Object}
      *         when {@code eventId} is {@code null} or empty
      * @throws TypeNotPresentException if a handler depends on generic type information from a
-     *         supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+     *         supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
      * @throws RuntimeException if a handler cannot be made accessible
      * @see #register(Object, String, ThreadMode)
      */
@@ -2716,7 +2569,7 @@ public final class EventBus {
      *         has an unannotated {@link Subscriber#on(Object)} resolving to {@code Object} when
      *         {@code eventId} is {@code null} or empty, or {@code threadMode} is unsupported
      * @throws TypeNotPresentException if a handler depends on generic type information from a
-     *         supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+     *         supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
      * @throws RuntimeException if a handler cannot be made accessible
      * @see #register(Object, String, ThreadMode)
      */
@@ -2745,15 +2598,22 @@ public final class EventBus {
             final SubIdentifier[] previous = registrations.remove(subscriber);
             if (previous != null) {
                 replaceHandlers(previous, NO_SUBS);
-                if (registrations.isEmpty()) {
+                final int remaining = registrations.size();
+                // Update count after route and snapshot updates so lock-free readers see consistent state. Finish both
+                // before replacing the map: if that runs out of memory, a stale snapshot would keep reporting and
+                // retaining the removed subscriber, and unregistering it again would not repair it.
+                allHandlersSnapshot = remaining == 0 ? NO_SUBS : null;
+                subscriberCount = remaining;
+
+                if (remaining == 0) {
                     // IdentityHashMap retains its peak backing table after a burst; reset when empty.
                     registrations = new IdentityHashMap<>(4);
-                    allHandlersSnapshot = NO_SUBS;
-                } else {
-                    allHandlersSnapshot = null;
+                    registrationsPeak = 0;
+                } else if (isSparse(remaining, registrationsPeak)) {
+                    registrations = new IdentityHashMap<>(registrations);
+                    registrationsPeak = remaining;
                 }
-                // Update count after route and snapshot updates so lock-free readers see consistent state.
-                subscriberCount = registrations.size();
+                compactRoutes(previous);
             }
         }
 
@@ -2770,6 +2630,7 @@ public final class EventBus {
             if (route.handlers.isEmpty()) {
                 if (sub.eventId == null) {
                     route.handlers = new LinkedHashSet<>(2);
+                    route.peak = 0;
                     route.snapshot = NO_SUBS;
                 } else {
                     route.snapshot = null;
@@ -2793,6 +2654,7 @@ public final class EventBus {
         for (final SubIdentifier sub : replacement) {
             final Route route = sub.eventId == null ? unqualifiedRoute : routes.computeIfAbsent(sub.eventId, id -> new Route());
             route.handlers.add(sub);
+            route.peak = Math.max(route.peak, route.handlers.size());
             route.snapshot = null;
         }
 
@@ -2803,6 +2665,7 @@ public final class EventBus {
                 if (sub.eventId == null) {
                     if (unqualifiedRoute.handlers.isEmpty()) {
                         unqualifiedRoute.handlers = new LinkedHashSet<>(2);
+                        unqualifiedRoute.peak = 0;
                         unqualifiedRoute.snapshot = NO_SUBS;
                     }
                 } else {
@@ -2811,6 +2674,20 @@ public final class EventBus {
                         routes.remove(sub.eventId);
                     }
                 }
+            }
+        }
+    }
+
+    /**
+     * Shrinks the routes that {@code previous} handlers left behind after a burst. Call it once the registry is
+     * otherwise consistent: it only saves memory, but copying a set can itself run out of memory.
+     */
+    private void compactRoutes(final SubIdentifier[] previous) {
+        for (final SubIdentifier sub : previous) {
+            final Route route = routeFor(sub.eventId);
+            if (route != null && isSparse(route.handlers.size(), route.peak)) {
+                route.handlers = new LinkedHashSet<>(route.handlers);
+                route.peak = route.handlers.size();
             }
         }
     }
@@ -2848,6 +2725,11 @@ public final class EventBus {
      * and submission exceptions such as {@link RejectedExecutionException}, then continues
      * delivery. An {@link Error} from the executor or a deduplication comparison propagates
      * to the caller and stops delivery to the remaining handlers.</p>
+     *
+     * <p>If a callback throws {@link InterruptedException}, the bus also restores the interrupt status
+     * of the thread that ran it. The remaining handlers, sticky replays and executor submissions that the same
+     * thread carries out for this call run with the status set. After a synchronous delivery the poster can
+     * still observe the interruption, unless one of them cleared the status.</p>
      *
      * <p>If an executor queues a task and then throws before delivery begins, a handler using
      * {@link Subscribe#intervalMillis() throttling} or {@link Subscribe#deduplicate() deduplication}
@@ -2896,7 +2778,7 @@ public final class EventBus {
         }
         SubIdentifier[] snapshot = current.snapshot;
         if (snapshot == null) {
-            snapshot = current.handlers.isEmpty() ? NO_SUBS : current.handlers.toArray(NO_SUBS);
+            snapshot = current.handlers.toArray(NO_SUBS);
             current.snapshot = snapshot;
         }
         return snapshot;
@@ -2972,7 +2854,9 @@ public final class EventBus {
             // A same-ID repost is a new live delivery and preserves the replay already owed on this channel.
             if (!channel.events.containsKey(event)) {
                 channel.events.put(event, new StickyEvent(event));
+                channel.peak = Math.max(channel.peak, channel.events.size());
                 channel.snapshot = null;
+                stickyChannelsPeak = Math.max(stickyChannelsPeak, stickyChannels.size());
             }
 
             subscribers = resolveSubscribersLocked(normalizedEventId);
@@ -3064,7 +2948,7 @@ public final class EventBus {
 
         synchronized (routes) {
             final StickyChannel channel = stickyChannelFor(normalizedEventId);
-            if (channel != null && !channel.events.isEmpty() && channel.events.keySet().removeIf(matchType::isInstance)) {
+            if (channel != null && channel.events.keySet().removeIf(matchType::isInstance)) {
                 onStickyChannelMutated(normalizedEventId, channel);
                 return true;
             }
@@ -3075,20 +2959,26 @@ public final class EventBus {
 
     /** Called under the {@code routes} monitor after removing one or more events from {@code channel}. */
     private void onStickyChannelMutated(final String normalizedEventId, final StickyChannel channel) {
+        // Invalidate before replacing the map: running out of memory there must not leave removed events in the snapshot.
+        channel.snapshot = null;
+
         if (channel.events.isEmpty()) {
-            channel.snapshot = NO_STICKY_EVENTS;
-            if (normalizedEventId == null) {
-                // IdentityHashMap.clear() retains the entire backing table after a large burst.
-                channel.events = new IdentityHashMap<>(0);
-            } else {
+            channel.reset();
+            if (normalizedEventId != null) {
                 stickyChannels.remove(normalizedEventId);
                 if (stickyChannels.isEmpty()) {
                     // ConcurrentHashMap.clear()/remove() retains peak table capacity after a channel burst.
                     stickyChannels = new ConcurrentHashMap<>();
+                    stickyChannelsPeak = 0;
+                } else if (isSparse(stickyChannels.size(), stickyChannelsPeak)) {
+                    // Lock-free readers see either map. Both hold the same channels.
+                    stickyChannels = new ConcurrentHashMap<>(stickyChannels);
+                    stickyChannelsPeak = stickyChannels.size();
                 }
             }
-        } else {
-            channel.snapshot = null;
+        } else if (isSparse(channel.events.size(), channel.peak)) {
+            channel.events = new IdentityHashMap<>(channel.events);
+            channel.peak = channel.events.size();
         }
     }
 
@@ -3107,16 +2997,16 @@ public final class EventBus {
             }
 
             if (hadUnqualified) {
-                unqualifiedSticky.events = new IdentityHashMap<>(0);
-                unqualifiedSticky.snapshot = NO_STICKY_EVENTS;
+                unqualifiedSticky.reset();
             }
             if (hadNamed) {
-                // Invalidate each channel's snapshot before replacing the map so in-flight replays observe removal
-                // and peak ConcurrentHashMap backing-table capacity is released.
+                // An in-flight replay holds its channel directly, so empty each one before dropping the map
+                // (which releases the peak ConcurrentHashMap table).
                 for (final StickyChannel channel : stickyChannels.values()) {
-                    channel.snapshot = NO_STICKY_EVENTS;
+                    channel.reset();
                 }
                 stickyChannels = new ConcurrentHashMap<>();
+                stickyChannelsPeak = 0;
             }
 
             return true;
@@ -3189,9 +3079,11 @@ public final class EventBus {
     }
 
     /**
-     * Filters on the posting thread before invoking the handler or submitting a task. Suppression never
-     * reaches the executor. A filtered submission becomes permanent when the executor returns normally
-     * or the callback starts, whichever comes first.
+     * Filters on the posting thread before invoking the handler or submitting a task. Equality checks,
+     * logging and invocation run outside the handler monitor, so accepted callbacks may overlap.
+     * Suppression never reaches the executor. A synchronous attempt is permanent once accepted. A filtered
+     * submission becomes permanent when the executor returns normally or the callback starts, whichever
+     * comes first.
      *
      * <p>If submission throws before either point, the reservation is released and a late task skips
      * its callback. Posts suppressed while submission was pending are never retried. An unfiltered
@@ -3200,52 +3092,41 @@ public final class EventBus {
      * dispatch paths log uniformly.</p>
      */
     void dispatch(final SubIdentifier identifier, final Object event) {
-        final ThreadMode mode = identifier.threadMode;
-        if (mode == ThreadMode.DEFAULT) {
-            deliver(identifier, event);
-        } else if (mode == ThreadMode.THREAD_POOL_EXECUTOR) {
-            if (identifier.filterState == null) {
+        // Registration admits only the two supported modes.
+        final boolean synchronous = identifier.threadMode == ThreadMode.DEFAULT;
+
+        if (identifier.filterState == null) {
+            if (synchronous) {
+                invoke(identifier, event);
+            } else {
                 executor.execute(() -> invoke(identifier, event));
-                return;
             }
-
-            final Reservation reservation = reserve(identifier, event, false);
-            if (!reservation.accepted) {
-                return;
-            }
-
-            try {
-                executor.execute(() -> {
-                    // A task queued by an executor that subsequently threw may run after rollback.
-                    if (identifier.commit(reservation)) {
-                        invoke(identifier, event);
-                    }
-                });
-                identifier.commit(reservation);
-            } catch (final Throwable e) {
-                // A callback that started before execute threw has already committed the attempt.
-                identifier.release(reservation);
-                throw e;
-            }
-        } else {
-            throw new IllegalArgumentException("Unsupported thread mode: " + mode);
-        }
-    }
-
-    /**
-     * Delivers synchronously. Filter state becomes permanent before logging or invoking the handler,
-     * including when either operation posts another event. Equality checks, logging and invocation
-     * run outside the handler monitor. Accepted callbacks may overlap.
-     */
-    void deliver(final SubIdentifier sub, final Object event) {
-        if (sub.filterState == null) {
-            invoke(sub, event);
             return;
         }
-        // A synchronous attempt can never be released, so it is committed in the critical section that reserves it.
-        final Reservation reservation = reserve(sub, event, true);
-        if (reservation.accepted) {
-            invoke(sub, event);
+
+        final Reservation reservation = reserve(identifier, event);
+        if (!reservation.accepted) {
+            return;
+        }
+
+        if (synchronous) {
+            // The reservation is already permanent, even if logging or the handler posts another event.
+            invoke(identifier, event);
+            return;
+        }
+
+        try {
+            executor.execute(() -> {
+                // A task queued by an executor that subsequently threw may run after rollback.
+                if (identifier.commit(reservation)) {
+                    invoke(identifier, event);
+                }
+            });
+            identifier.commit(reservation);
+        } catch (final Throwable e) {
+            // A callback that started before execute threw has already committed the attempt.
+            identifier.release(reservation);
+            throw e;
         }
     }
 
@@ -3253,8 +3134,8 @@ public final class EventBus {
      * Atomically reserves a delivery attempt for {@code event} (interval throttling and deduplication) and
      * logs a suppressed event at debug level. No application code runs under the filter monitor.
      */
-    private static Reservation reserve(final SubIdentifier sub, final Object event, final boolean commitNow) {
-        final Reservation reservation = sub.reservePost(event, commitNow);
+    private static Reservation reserve(final SubIdentifier sub, final Object event) {
+        final Reservation reservation = sub.reservePost(event);
 
         // No application code (including diagnostic toString/logging callbacks) runs under the filter monitor.
         if (!reservation.accepted && logger.isDebugEnabled()) {
@@ -3272,6 +3153,7 @@ public final class EventBus {
     /**
      * Invokes the subscriber method for an already-reserved delivery. Any failure from the subscriber
      * or reflective dispatch (unwrapping {@link InvocationTargetException}) is caught and logged, never propagated.
+     * An {@link InterruptedException} also restores the interrupt status of the current thread.
      */
     @SuppressWarnings("unchecked")
     private static void invoke(final SubIdentifier sub, final Object event) {
@@ -3298,7 +3180,16 @@ public final class EventBus {
     }
 
     private static void logInvocationFailure(final SubIdentifier sub, final Object event, final Throwable failure) {
-        logger.error("Failed to post event: " + diagnosticString(event) + " to subscriber: " + diagnosticString(sub), failure);
+        try {
+            logger.error("Failed to post event: " + diagnosticString(event) + " to subscriber: " + diagnosticString(sub), failure);
+        } finally {
+            if (failure instanceof InterruptedException) {
+                // By convention, whoever throws it has cleared the interrupt status, and the exception stops here. For
+                // synchronous delivery this is the poster's own thread, which must still see that it was asked to stop.
+                // Restore the status after logging: an interrupted thread can break appenders that write through NIO.
+                Thread.currentThread().interrupt();
+            }
+        }
     }
 
     /** Describes application objects without letting a broken description interrupt dispatch. */
@@ -3347,9 +3238,6 @@ public final class EventBus {
         /** The subscriber's {@code lastPostTimeNanos} after this reservation. */
         final long lastPostTimeNanos;
 
-        /** The subscriber's {@code hasPosted} after this reservation. */
-        final boolean hasPosted;
-
         /** The subscriber's {@code previousEvent} after this reservation. */
         final Object previousEvent;
 
@@ -3360,6 +3248,7 @@ public final class EventBus {
          * Whether this reservation is permanent: a synchronous delivery's from creation, an asynchronous submission's once
          * {@code execute} returned normally or its callback began. Written under the subscriber monitor, after clearing
          * predecessor history; once {@code true} it never changes, allowing later operations to skip the monitor.
+         * The shared constants are always committed, so commit and release ignore them.
          */
         volatile boolean committed;
 
@@ -3368,16 +3257,14 @@ public final class EventBus {
 
         private Reservation(final boolean accepted) {
             this.accepted = accepted;
-            committed = accepted;
+            committed = true; // Shared by all handlers, so commit and release must never change it.
             lastPostTimeNanos = 0;
-            hasPosted = false;
             previousEvent = null;
         }
 
-        Reservation(final long lastPostTimeNanos, final boolean hasPosted, final Object previousEvent, final Reservation previous) {
+        Reservation(final long lastPostTimeNanos, final Object previousEvent, final Reservation previous) {
             accepted = true;
             this.lastPostTimeNanos = lastPostTimeNanos;
-            this.hasPosted = hasPosted;
             this.previousEvent = previousEvent;
             this.previous = previous;
         }
@@ -3396,7 +3283,7 @@ public final class EventBus {
         /** Monotonic time when the last delivery attempt was accepted. Guarded by the owning {@link SubIdentifier} monitor. */
         long lastPostTimeNanos;
 
-        /** Whether an event-delivery attempt has already been recorded for interval throttling. Guarded by the owning {@link SubIdentifier} monitor. */
+        /** Whether a delivery attempt has been accepted and not rolled back. Guarded by the owning {@link SubIdentifier} monitor. */
         boolean hasPosted;
 
         /** Most recently accepted event, including failed callbacks, used for deduplication. Guarded by the owning {@link SubIdentifier} monitor. */
@@ -3462,7 +3349,7 @@ public final class EventBus {
         /** Per-registration mutable filtering state, or {@code null} for unfiltered handlers and cached prototypes. */
         final FilterState filterState;
 
-        private Reservation reservePost(final Object event, final boolean commitNow) {
+        private Reservation reservePost(final Object event) {
             final FilterState state = filterState;
             final boolean hasInterval = state.intervalNanos > 0;
             for (;;) {
@@ -3475,7 +3362,7 @@ public final class EventBus {
                         return Reservation.INTERVAL;
                     }
                     if (!deduplicate || state.previousEvent == null) {
-                        return recordReservation(now, event, commitNow);
+                        return recordReservation(now, event);
                     }
                     if (event == state.previousEvent) {
                         return Reservation.DUPLICATE;
@@ -3503,37 +3390,31 @@ public final class EventBus {
                     if (duplicate) {
                         return Reservation.DUPLICATE;
                     }
-                    return recordReservation(now, event, commitNow);
+                    return recordReservation(now, event);
                 }
             }
         }
 
         /** Records an accepted filtering decision while holding this subscriber's monitor. */
-        private Reservation recordReservation(final long now, final Object event, final boolean commitNow) {
+        private Reservation recordReservation(final long now, final Object event) {
             final FilterState state = filterState;
-            final long nextTime = state.intervalNanos > 0 ? now : state.lastPostTimeNanos;
-            final boolean nextHasPosted = state.intervalNanos > 0 || state.hasPosted;
-            final Object nextPreviousEvent = deduplicate ? event : state.previousEvent;
+            final Object nextPreviousEvent = deduplicate ? event : null;
+            final Reservation next;
 
-            // The handler's mode cannot change. A synchronous handler needs no rollback chain
-            // and can revalidate equality with a counter instead of allocating on every post.
-            if (commitNow && threadMode == ThreadMode.DEFAULT) {
-                state.lastPostTimeNanos = nextTime;
-                state.hasPosted = nextHasPosted;
-                state.previousEvent = nextPreviousEvent;
+            if (threadMode == ThreadMode.DEFAULT) {
+                // The handler's mode cannot change. A synchronous handler needs no rollback chain
+                // and can revalidate equality with a counter instead of allocating on every post.
                 state.synchronousVersion++;
-                return Reservation.SYNCHRONOUS;
+                next = Reservation.SYNCHRONOUS;
+            } else {
+                // Allocate before mutating state so OutOfMemoryError cannot leave FilterState inconsistent with currentReservation.
+                next = new Reservation(now, nextPreviousEvent, state.currentReservation);
+                state.currentReservation = next;
             }
 
-            // Allocate before mutating state so OutOfMemoryError cannot leave FilterState inconsistent with currentReservation.
-            final Reservation next = new Reservation(nextTime, nextHasPosted, nextPreviousEvent, state.currentReservation);
-            state.lastPostTimeNanos = nextTime;
-            state.hasPosted = nextHasPosted;
+            state.lastPostTimeNanos = now;
+            state.hasPosted = true;
             state.previousEvent = nextPreviousEvent;
-            state.currentReservation = next;
-            if (commitNow) {
-                commitUnderLock(next);
-            }
             return next;
         }
 
@@ -3553,7 +3434,7 @@ public final class EventBus {
          * Makes a submitted or attempted delivery permanent, discarding history that can no longer affect filtering.
          */
         boolean commit(final Reservation reservation) {
-            if (!reservation.accepted || reservation.committed) {
+            if (reservation.committed) {
                 return true;
             }
 
@@ -3562,10 +3443,7 @@ public final class EventBus {
                     return false;
                 }
 
-                if (!reservation.committed) {
-                    commitUnderLock(reservation);
-                }
-
+                commitUnderLock(reservation);
                 return true;
             }
         }
@@ -3577,7 +3455,7 @@ public final class EventBus {
          * never undone.
          */
         void release(final Reservation reservation) {
-            if (!reservation.accepted || reservation.committed) {
+            if (reservation.committed) {
                 return;
             }
 
@@ -3611,14 +3489,14 @@ public final class EventBus {
                 reservation.previous = null;
 
                 state.lastPostTimeNanos = restored == null ? 0 : restored.lastPostTimeNanos;
-                state.hasPosted = restored != null && restored.hasPosted;
+                state.hasPosted = restored != null;
                 state.previousEvent = restored == null ? null : restored.previousEvent;
             }
         }
 
         boolean isWithinPostInterval(final long currentTimeNanos) {
             final FilterState state = filterState;
-            if (state == null || state.intervalNanos <= 0 || !state.hasPosted) {
+            if (state.intervalNanos <= 0 || !state.hasPosted) {
                 return false;
             }
 
@@ -3627,19 +3505,6 @@ public final class EventBus {
             // Fail open for an elapsed value outside nanoTime's reliable half-range (for example,
             // an interval spanning at least 2^63 nanoseconds) instead of suppressing indefinitely.
             return elapsedNanos >= 0 && elapsedNanos < state.intervalNanos;
-        }
-
-        void recordPostTime(final long currentTimeNanos) {
-            final FilterState state = filterState;
-            if (state != null) {
-                state.lastPostTimeNanos = currentTimeNanos;
-                state.hasPosted = true;
-            }
-        }
-
-        /** Package-private convenience constructor used by unit tests. */
-        SubIdentifier(final Method method, final Class<?> eventType) {
-            this(method, method, eventType, null, method.getDeclaringClass() == Subscriber.class, true);
         }
 
         /**
@@ -3653,11 +3518,6 @@ public final class EventBus {
          */
         SubIdentifier(final Method declaration, final Method invocable, final Class<?> eventType, final Class<?>[] additionalBounds,
                 final boolean directSubscriber) {
-            this(declaration, invocable, eventType, additionalBounds, directSubscriber, false);
-        }
-
-        private SubIdentifier(final Method declaration, final Method invocable, final Class<?> eventType, final Class<?>[] additionalBounds,
-                final boolean directSubscriber, final boolean allocateFilterState) {
             final Subscribe subscribe = declaration.getAnnotation(Subscribe.class);
             instance = null;
             method = invocable;
@@ -3673,7 +3533,7 @@ public final class EventBus {
             intervalMillis = subscribe == null ? 0 : Math.max(0L, subscribe.intervalMillis());
             deduplicate = subscribe != null && subscribe.deduplicate();
             this.directSubscriber = directSubscriber;
-            filterState = allocateFilterState && (intervalMillis > 0 || deduplicate) ? new FilterState(intervalMillis) : null;
+            filterState = null;
 
             if (directSubscriber || isPubliclyAccessible(invocable)) {
                 return; // Direct interface calls and publicly exported methods need no reflective access override.

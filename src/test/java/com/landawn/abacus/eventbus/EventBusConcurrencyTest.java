@@ -592,23 +592,53 @@ public class EventBusConcurrencyTest extends TestBase {
 
     @Test
     void register_whenObservingSubscriberCountConcurrently_hasConsistentSnapshots() throws InterruptedException {
-        for (int round = 0; round < 2_000; round++) {
-            final EventBus bus = EventBus.create();
-            final Object subscriber = new Object() {
-                @Subscribe
-                public void on(final String event) {
-                }
-            };
+        final int rounds = 2_000;
+        final EventBus[] buses = new EventBus[rounds];
+        for (int round = 0; round < rounds; round++) {
+            buses[round] = EventBus.create();
             // Warm empty snapshots before racing registration against lock-free reads.
-            assertFalse(bus.hasAnySubscribers(String.class));
-            assertFalse(bus.hasSubscribers(String.class));
+            assertFalse(buses[round].hasAnySubscribers(String.class));
+            assertFalse(buses[round].hasSubscribers(String.class));
+        }
+        final Object subscriber = new Object() {
+            @Subscribe
+            public void on(final String event) {
+            }
+        };
 
-            runConcurrently(() -> bus.register(subscriber), () -> {
-                if (bus.countOfSubscribers() == 1) {
+        // Two long-lived workers meet once per round. Starting two threads per round instead made this test
+        // time out on a loaded machine, and rarely had the observer running while the count was published.
+        final AtomicInteger observedRounds = new AtomicInteger();
+        final AtomicBoolean registrationEnded = new AtomicBoolean();
+        runConcurrently(() -> {
+            try {
+                for (int round = 0; round < rounds; round++) {
+                    while (observedRounds.get() < round) {
+                        Thread.yield();
+                    }
+                    buses[round].register(subscriber);
+                }
+            } finally {
+                registrationEnded.set(true); // Release the observer if a registration failed.
+            }
+        }, () -> {
+            try {
+                for (int round = 0; round < rounds; round++) {
+                    final EventBus bus = buses[round];
+                    while (bus.countOfSubscribers() == 0) {
+                        // Read the flag first: once it is set, every successful registration is already visible.
+                        if (registrationEnded.get() && bus.countOfSubscribers() == 0) {
+                            return; // The registering worker reports its own failure.
+                        }
+                        Thread.onSpinWait();
+                    }
                     assertTrue(bus.hasAnySubscribers(String.class), "countOfSubscribers() == 1 must never precede hasAnySubscribers()");
                     assertTrue(bus.hasSubscribers(String.class), "countOfSubscribers() == 1 must never precede hasSubscribers()");
+                    observedRounds.set(round + 1);
                 }
-            });
-        }
+            } finally {
+                observedRounds.set(rounds); // Release the registering worker if an assertion failed.
+            }
+        });
     }
 }

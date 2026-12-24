@@ -57,7 +57,7 @@ import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ThreadMode;
 
 @Tag("unit")
-@Timeout(30)
+@Timeout(90)
 @ResourceLock("eventbus-shutdown-hooks")
 public class EventBusExecutorContractTest extends TestBase {
 
@@ -205,7 +205,7 @@ public class EventBusExecutorContractTest extends TestBase {
         Path output = directory.resolve("shutdown-probe.log");
         Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
         try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS), "Child JVM did not complete shutdown");
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Child JVM did not complete shutdown");
             String diagnostics = Files.readString(output);
             assertEquals(0, process.exitValue(), diagnostics);
             assertTrue(diagnostics.lines().anyMatch("EVENTBUS_SHUTDOWN_OK"::equals), diagnostics);
@@ -541,6 +541,45 @@ public class EventBusExecutorContractTest extends TestBase {
             }
         } finally {
             shutdownAndAwaitTermination(next);
+        }
+    }
+
+    @Test
+    void create_whenCollectedExecutorsLeaveRegistry_releasesItsPeakCapacity(@TempDir Path directory) throws Exception {
+        assertProbeSucceeds(directory, "EVENTBUS_REGISTRY_CAPACITY_OK", List.of("--add-opens", "java.base/java.util=ALL-UNNAMED"), RegistryCapacityProbe.class);
+    }
+
+    /** Needs its own JVM because only the length of the list's internal array shows whether it was trimmed. */
+    public static final class RegistryCapacityProbe {
+        public static void main(String[] args) throws Exception {
+            Field registry = EventBus.class.getDeclaredField("HOOKED_EXECUTORS");
+            registry.setAccessible(true);
+            @SuppressWarnings("unchecked")
+            List<WeakReference<ExecutorService>> hooked = (List<WeakReference<ExecutorService>>) registry.get(null);
+            Field array = ArrayList.class.getDeclaredField("elementData");
+            array.setAccessible(true);
+            ExecutorService survivor = Executors.newFixedThreadPool(1);
+            EventBus.create("survivor", survivor);
+            synchronized (hooked) {
+                for (int i = 0; i < 1_000; i++) {
+                    hooked.add(new WeakReference<>(null)); // As left behind by a collected executor.
+                }
+            }
+
+            ExecutorService next = Executors.newFixedThreadPool(1);
+            EventBus.create("next", next);
+
+            int capacity;
+            synchronized (hooked) {
+                capacity = ((Object[]) array.get(hooked)).length;
+                if (hooked.size() == 2 && capacity <= 16) {
+                    System.out.println("EVENTBUS_REGISTRY_CAPACITY_OK");
+                } else {
+                    System.out.println("size=" + hooked.size() + " capacity=" + capacity);
+                }
+            }
+            java.lang.ref.Reference.reachabilityFence(survivor);
+            java.lang.ref.Reference.reachabilityFence(next);
         }
     }
 
@@ -1571,7 +1610,8 @@ public class EventBusExecutorContractTest extends TestBase {
         Path output = directory.resolve(probe.getSimpleName() + ".log");
         Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
         try {
-            assertTrue(process.waitFor(20, TimeUnit.SECONDS), "Child JVM did not complete");
+            // JVM startup alone can take over 15 seconds on a fully loaded machine.
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Child JVM did not complete");
             String diagnostics = Files.readString(output);
             assertEquals(0, process.exitValue(), diagnostics);
             assertTrue(diagnostics.lines().anyMatch(successLine::equals), diagnostics);

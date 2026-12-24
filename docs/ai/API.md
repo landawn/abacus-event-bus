@@ -1,7 +1,7 @@
 # abacus-event-bus API Index (v1.1.2)
-- Build: 7239b928dbfc19c4cd6d594ff9b40ef134e3c218
+- Build: ec453a9b99374d2794cfe7697f9b939286ada98c
 - Java: 21
-- Generated: 2026-12-13
+- Generated: 2026-12-23
 
 ## Packages
 - com.landawn.abacus.eventbus — Publishes Java objects to matching handlers on a thread-safe EventBus.
@@ -163,7 +163,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** this bus
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object`
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
   - `java.lang.RuntimeException` — if a handler cannot be made accessible
 - **See also:** #register(Object, String, ThreadMode)
 - **Signature:** `public EventBus register(final Object subscriber, final String eventId)`
@@ -174,7 +174,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** this bus
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
   - `java.lang.RuntimeException` — if a handler cannot be made accessible
 - **See also:** #register(Object, String, ThreadMode)
 - **Signature:** `public EventBus register(final Object subscriber, final ThreadMode threadMode)`
@@ -185,7 +185,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** this bus
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object`, or `threadMode` is unsupported
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
   - `java.lang.RuntimeException` — if a handler cannot be made accessible
 - **See also:** #register(Object, String, ThreadMode)
 - **Signature:** `public EventBus register(final Object subscriber, final String eventId, final ThreadMode threadMode)`
@@ -199,7 +199,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** this bus
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
   - `java.lang.RuntimeException` — if a handler cannot be made accessible
 - **Examples:**
   ```java
@@ -214,7 +214,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** this bus
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
   - `java.lang.RuntimeException` — if a handler cannot be made accessible
 - **Examples:**
   ```java
@@ -230,7 +230,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** this bus
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
   - `java.lang.RuntimeException` — if a handler cannot be made accessible
 - **See also:** #register(Object, String, ThreadMode)
 ##### unregister(...) -> EventBus
@@ -250,6 +250,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Signature:** `public EventBus post(final String eventId, final Object event)`
 - **Summary:** Posts the same event object to matching handlers in unspecified order.
 - **Contract:**
+  - If a callback throws InterruptedException, the bus also restores the interrupt status of the thread that ran it.
   - If an executor queues a task and then throws before delivery begins, a handler using throttling or deduplication releases its pending attempt and skips the late task.
   - A handler with neither filter can still run if the executor later executes the task.
 - **Parameters:**

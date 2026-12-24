@@ -147,6 +147,8 @@ bus.unregister(listener);
 
 Subscriber methods must be public, non-static, and accept exactly one parameter. Use `void` methods; return values are not used. Primitive parameters are matched through their boxed types, so an `int` handler can receive an `Integer` event.
 
+In Kotlin and Scala, do not overload a contract callback that takes a primitive, such as `on(event: Int)` in a `Subscriber<Int>`, with another primitive or boxed `on` method. The compiled class does not show which one implements the contract, so the bus can deliver an event twice or require an event ID.
+
 Registration ignores static and private interface methods. It rejects annotated static or non-public class methods, annotated public instance methods with the wrong number of parameters, unsupported thread modes, and subscribers with no usable handlers.
 
 ### Lambdas and method references
@@ -513,9 +515,10 @@ The supported delivery modes are `ThreadMode.DEFAULT` and `ThreadMode.THREAD_POO
 | No usable subscriber method, conflicting inherited settings or event types, or unsupported registration thread mode | `IllegalArgumentException`. |
 | Annotated static or non-public class method, or public annotated instance method with invalid parameter count | `IllegalArgumentException` during registration. |
 | Lambda or other unannotated Object-typed `Subscriber` registered without a non-empty ID | `IllegalArgumentException`. |
-| Handler depends on generic supertype metadata that cannot be loaded or unambiguously recovered | `TypeNotPresentException` during registration. |
+| Handler depends on generic supertype metadata, including type variable bounds, that cannot be loaded or unambiguously recovered | `TypeNotPresentException` during registration. |
 | Subscriber callback throws | Caught and logged; other matching handlers can still receive the event. |
 | Executor submission throws an exception such as `RejectedExecutionException` | Public posting and sticky replay log it and continue to other deliveries. |
+| A handler throws `InterruptedException` | The failure is logged and the interrupt status of the thread that ran the handler is restored. After synchronous delivery the poster still sees the interruption, unless a later handler clears the status. |
 | Executor submission throws an `Error` | The error propagates; posting is not an all-throwable isolation boundary. |
 | No matching subscriber | Ordinary posting completes without retaining or retrying the event. |
 

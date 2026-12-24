@@ -2,10 +2,10 @@
   "library": {
     "name": "abacus-event-bus",
     "version": "1.1.2",
-    "generated_at": "2026-12-13",
+    "generated_at": "2026-12-23",
     "java_target": "21",
     "source": {
-      "git_sha": "7239b928dbfc19c4cd6d594ff9b40ef134e3c218"
+      "git_sha": "ec453a9b99374d2794cfe7697f9b939286ada98c"
     }
   },
   "packages": [
@@ -456,7 +456,7 @@
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -504,7 +504,7 @@
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -552,7 +552,7 @@
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -606,7 +606,7 @@
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -665,7 +665,7 @@
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -728,7 +728,7 @@
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
@@ -837,6 +837,7 @@
               "javadoc_summary": "Posts the same event object to matching handlers in unspecified order.",
               "returns": "this bus, regardless of the number of matches",
               "contract": [
+                "If a callback throws InterruptedException, the bus also restores the interrupt status of the thread that ran it.",
                 "If an executor queues a task and then throws before delivery begins, a handler using throttling or deduplication releases its pending attempt and skips the late task.",
                 "A handler with neither filter can still run if the executor later executes the task."
               ],

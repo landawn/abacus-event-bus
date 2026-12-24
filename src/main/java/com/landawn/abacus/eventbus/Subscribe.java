@@ -25,6 +25,11 @@ import com.landawn.abacus.util.ThreadMode;
 /**
  * Marks a public instance method as an {@link EventBus} handler. Its single parameter declares the
  * event type. The bus ignores the return value and logs handler failures, including {@link Error}.
+ * If a handler throws {@link InterruptedException}, the bus also restores the thread's interrupt status.
+ *
+ * <p>In Kotlin and Scala, do not overload a contract callback that takes a primitive, such as
+ * {@code on(event: Int)} in a {@code Subscriber<Int>}, with another primitive or boxed {@code on} method.
+ * The compiled class does not show which one implements the contract, so an event can be delivered twice.</p>
  *
  * <pre>{@code
  * class StatusListener {

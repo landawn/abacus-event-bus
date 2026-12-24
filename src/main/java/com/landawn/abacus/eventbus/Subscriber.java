@@ -73,7 +73,8 @@ public interface Subscriber<E> {
      * precedence over the annotated {@link Subscribe#threadMode() thread mode}. The same callback
      * can run concurrently on multiple threads.
      *
-     * <p>The bus catches and logs callback failures (including {@link Error}). Calling this method
+     * <p>The bus catches and logs callback failures (including {@link Error}). After an
+     * {@link InterruptedException} it also restores the thread's interrupt status. Calling this method
      * directly bypasses the bus's routing, filtering, thread selection and exception handling.</p>
      *
      * @param event the event, always non-{@code null} when delivered by the bus

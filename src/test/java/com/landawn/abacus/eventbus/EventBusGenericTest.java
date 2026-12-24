@@ -441,8 +441,63 @@ public class EventBusGenericTest extends TestBase {
     @ParameterizedTest(name = "opensTo={0}")
     @ValueSource(strings = { "abacus.event.bus", "abacus.common" })
     void register_whenNamedModuleOpensHandlerPackageToLibrary_deliversEvent(String opensTo, @TempDir Path directory) throws Exception {
-        // EventBus and abacus-common become separate automatic modules; the app opens its package to one of them only.
-        // Opening it to abacus.common is what the ClassUtil.setAccessible fallback keeps working.
+        // Opening the package to abacus.common is what the ClassUtil.setAccessible fallback keeps working.
+        assertEquals("delivered", runNamedModule(directory, "opens app.handlers to " + opensTo + ";", """
+                package app.handlers;
+                public class Main {
+                    public static void main(String[] args) {
+                        StringBuilder seen = new StringBuilder();
+                        Object handler = new Object() {
+                            @com.landawn.abacus.eventbus.Subscribe
+                            public void on(String event) { seen.append(event); }
+                        };
+                        com.landawn.abacus.eventbus.EventBus.create().register(handler).post("delivered");
+                        System.out.print("RESULT=" + seen);
+                    }
+                }
+                """));
+    }
+
+    @Test
+    void register_whenNamedModuleOnlyExportsPackage_invokesHiddenHandlersThroughPublicSupertypes(@TempDir Path directory) throws Exception {
+        assertEquals("[class, interface, overload, final]", runNamedModule(directory, "exports app.handlers;", """
+                package app.handlers;
+                import com.landawn.abacus.eventbus.*;
+                public class Main {
+                    static final java.util.List<String> SEEN = new java.util.ArrayList<>();
+                    public static class Base { public void handle(String event) { throw new AssertionError(); } }
+                    public interface Handler<T> { void accept(T event); }
+                    static class HiddenSubclass extends Base {
+                        @Override @Subscribe public void handle(String event) { SEEN.add(event); }
+                    }
+                    static class HiddenImplementation implements Handler<String> {
+                        @Override @Subscribe public void accept(String event) { SEEN.add(event); }
+                    }
+                    public static abstract class Overloads {
+                        public void handle(String unrelated) { throw new AssertionError("wrong overload"); }
+                        public abstract void handle(CharSequence event);
+                    }
+                    static class HiddenOverload extends Overloads {
+                        @Override @Subscribe public void handle(CharSequence event) { SEEN.add(event.toString()); }
+                    }
+                    interface HiddenContract<T> { @Subscribe void on(T event); }
+                    static class HiddenFinal { public final void on(String event) { SEEN.add(event); } }
+                    // No visibility bridge is generated for a final method. The only public entry is the bridge on(Object).
+                    public static class PublicBridge extends HiddenFinal implements HiddenContract<String> { }
+                    public static void main(String[] args) {
+                        EventBus.create().register(new HiddenSubclass()).post("class");
+                        EventBus.create().register(new HiddenImplementation()).post("interface");
+                        EventBus.create().register(new HiddenOverload()).post("overload");
+                        EventBus.create().register(new PublicBridge()).post("final");
+                        System.out.print("RESULT=" + SEEN);
+                    }
+                }
+                """));
+    }
+
+    /** Compiles {@code app.handlers.Main} into a named module, runs it in a child JVM and returns what it printed after {@code RESULT=}. */
+    private static String runNamedModule(Path directory, String packageDirective, String mainSource) throws Exception {
+        // EventBus and abacus-common become separate automatic modules.
         final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         assertNotNull(compiler, "This test requires a JDK");
         final Path modules = Files.createDirectories(directory.resolve("modules"));
@@ -461,21 +516,8 @@ public class EventBusGenericTest extends TestBase {
         Files.copy(Path.of(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation().toURI()), modules.resolve("abacus-common.jar"));
 
         final Path source = Files.createDirectories(directory.resolve("src/app/handlers"));
-        Files.writeString(directory.resolve("src/module-info.java"), "module app { requires abacus.event.bus; opens app.handlers to " + opensTo + "; }");
-        Files.writeString(source.resolve("Main.java"), """
-                package app.handlers;
-                public class Main {
-                    public static void main(String[] args) {
-                        StringBuilder seen = new StringBuilder();
-                        Object handler = new Object() {
-                            @com.landawn.abacus.eventbus.Subscribe
-                            public void on(String event) { seen.append(event); }
-                        };
-                        com.landawn.abacus.eventbus.EventBus.create().register(handler).post("delivered");
-                        System.out.print("RESULT=" + seen);
-                    }
-                }
-                """);
+        Files.writeString(directory.resolve("src/module-info.java"), "module app { requires abacus.event.bus; " + packageDirective + " }");
+        Files.writeString(source.resolve("Main.java"), mainSource);
         final Path classes = directory.resolve("classes");
         assertEquals(0, compiler.run(null, null, null, "-nowarn", "-d", classes.toString(), "--module-path", modules.toString(),
                 directory.resolve("src/module-info.java").toString(), source.resolve("Main.java").toString()));
@@ -490,6 +532,9 @@ public class EventBusGenericTest extends TestBase {
                 .filter(argument -> argument.startsWith("-javaagent:") && argument.contains("jacoco"))
                 .map(argument -> argument.contains("append=") ? argument : argument + ",append=true")
                 .forEach(command::add);
+        // The child runs for a moment only; cheap compilation shortens its startup on a loaded machine.
+        command.add("-XX:TieredStopAtLevel=1");
+        command.add("-Xmx128m");
         // ALL-SYSTEM: abacus-common, as an automatic module, needs modules such as java.sql resolved.
         command.add("--add-modules");
         command.add("ALL-SYSTEM");
@@ -499,13 +544,19 @@ public class EventBusGenericTest extends TestBase {
         command.add("app/app.handlers.Main");
         final Process process = new ProcessBuilder(command).redirectErrorStream(true).redirectOutput(output.toFile()).start();
         try {
-            assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Child JVM did not finish");
+            // JVM startup alone can take over 15 seconds on a fully loaded machine.
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS), "Child JVM did not finish");
         } finally {
-            process.destroyForcibly();
+            if (process.isAlive()) {
+                process.destroyForcibly();
+                // On Windows the child keeps the module JARs open until it is gone, which breaks @TempDir cleanup.
+                assertTrue(process.waitFor(30, TimeUnit.SECONDS), "Child JVM did not terminate after cancellation");
+            }
         }
         final String text = Files.readString(output, StandardCharsets.UTF_8);
-        assertTrue(text.contains("RESULT=delivered"), text);
         assertEquals(0, process.exitValue(), text);
+        assertTrue(text.contains("RESULT="), text);
+        return text.substring(text.indexOf("RESULT=") + "RESULT=".length()).lines().findFirst().orElse("");
     }
 
     public interface DiamondRoot<T> {

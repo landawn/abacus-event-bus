@@ -1126,8 +1126,8 @@ public class EventBusDiscoveryRegressionTest extends TestBase {
     }
 
     /**
-     * Compiles fixtures that override {@code <T extends Runnable & CharSequence> void handle(T)} with
-     * {@code void handle(Runnable)} via {@code javac} (permitted by JLS 8.4.2, but rejected at compile time
+     * Compiles fixtures that override a method taking a {@code T extends Runnable & CharSequence} with one
+     * taking the erased {@code Runnable} via {@code javac} (permitted by JLS 8.4.2, but rejected at compile time
      * by Eclipse JDT).
      */
     private static Path compileErasedIntersectionFixtures(final Path directory) throws Exception {
@@ -1166,6 +1166,24 @@ public class EventBusDiscoveryRegressionTest extends TestBase {
 
                     @SuppressWarnings("rawtypes")
                     public static final class RawIntersectionChild extends GenericIntersectionMid {
+                    }
+
+                    public static class LocalOverrideOuter<X extends Runnable & CharSequence> {
+                        public Object listener(final List<Object> events) {
+                            class Base {
+                                @Subscribe
+                                public void on(final X event) {
+                                    throw new AssertionError("overridden");
+                                }
+                            }
+                            class Listener extends Base {
+                                @Override
+                                public void on(final Runnable event) {
+                                    events.add(event);
+                                }
+                            }
+                            return new Listener();
+                        }
                     }
                 }
                 """);
@@ -1218,5 +1236,211 @@ public class EventBusDiscoveryRegressionTest extends TestBase {
 
     @SuppressWarnings("rawtypes")
     static final class RawChildOfRawMid extends RawIntersectionMid {
+    }
+
+    /** Local and anonymous classes of a generic class. Their simple names are not raw types. */
+    static class GenericOuter<X> {
+        final List<Object> events;
+        final Object initializerListener;
+
+        GenericOuter(final List<Object> events) {
+            this.events = events;
+        }
+
+        {
+            abstract class Base implements Subscriber<String> {
+            }
+            class Listener extends Base {
+                @Override
+                @Subscribe
+                public void on(final String event) {
+                    events().add(event);
+                }
+            }
+            initializerListener = new Listener();
+        }
+
+        List<Object> events() {
+            return events;
+        }
+
+        Object localListener() {
+            abstract class Base implements Subscriber<String> {
+            }
+            class Listener extends Base {
+                @Override
+                @Subscribe
+                public void on(final String event) {
+                    events.add(event);
+                }
+            }
+            return new Listener();
+        }
+
+        Object anonymousListener() {
+            abstract class Base implements Subscriber<String> {
+            }
+            return new Base() {
+                @Override
+                @Subscribe
+                public void on(final String event) {
+                    events.add(event);
+                }
+            };
+        }
+
+        Object multiLevelListener() {
+            abstract class Base<T> {
+                @Subscribe
+                public void on(final T event) {
+                    throw new AssertionError("overridden");
+                }
+            }
+            abstract class Middle extends Base<String> {
+            }
+            class Listener extends Middle {
+                @Override
+                @Subscribe
+                public void on(final String event) {
+                    events.add(event);
+                }
+            }
+            return new Listener();
+        }
+    }
+
+    @Test
+    void register_whenLocalClassIsEnclosedByGenericClass_registersOverrideOnce() {
+        final List<Object> events = new ArrayList<>();
+        final GenericOuter<Integer> outer = new GenericOuter<>(events);
+        final List<Object> listeners = List.of(outer.localListener(), outer.anonymousListener(), outer.multiLevelListener(), outer.initializerListener);
+
+        for (final Object listener : listeners) {
+            events.clear();
+            final EventBus bus = EventBus.create().register(listener);
+            bus.post("once").post(1);
+            assertEquals(List.of("once"), events, listener.getClass().getName());
+            assertFalse(bus.hasSubscribers(Integer.class), listener.getClass().getName());
+        }
+    }
+
+    static class SharedOwner<T> {
+        final List<Object> events = new ArrayList<>();
+
+        class Handler {
+            @Subscribe
+            public void on(final T event) {
+                events.add(event);
+            }
+        }
+
+        @SuppressWarnings("rawtypes")
+        class RawMiddle extends SharedOwner.Handler {
+            RawMiddle(final SharedOwner owner) {
+                owner.super();
+            }
+        }
+    }
+
+    static final class RawInnerListener extends SharedOwner<String>.RawMiddle {
+        RawInnerListener(final SharedOwner<String> owner) {
+            owner.super(owner);
+        }
+    }
+
+    /** RawMiddle extends the raw SharedOwner.Handler, so the String binding of its own owner does not apply to on(T). */
+    @Test
+    void register_whenInnerSuperclassIsRaw_ignoresBindingOfSharedOwner() {
+        final SharedOwner<String> owner = new SharedOwner<>();
+        EventBus.create().register(new RawInnerListener(owner)).post("text").post(1);
+        assertEquals(List.of("text", 1), owner.events);
+    }
+
+    interface RunnableTextComparable<T extends Runnable & CharSequence & Comparable<T>> {
+        @Subscribe
+        void handle(T event);
+    }
+
+    interface RunnableComparableText<T extends Runnable & Comparable<T> & CharSequence> {
+        @Subscribe
+        void handle(T event);
+    }
+
+    // The type parameters belong to the interfaces because ecj, unlike javac, does not let handle(Runnable)
+    // override a method that declares them itself.
+    @SuppressWarnings("rawtypes")
+    static final class ReorderedBoundsListener implements RunnableTextComparable, RunnableComparableText {
+        int calls;
+
+        @Override
+        public void handle(final Runnable event) {
+            calls++;
+        }
+    }
+
+    record RunnableText(String value) implements Runnable, CharSequence, Comparable<RunnableText> {
+        @Override
+        public void run() {
+        }
+
+        @Override
+        public int length() {
+            return value.length();
+        }
+
+        @Override
+        public char charAt(final int index) {
+            return value.charAt(index);
+        }
+
+        @Override
+        public CharSequence subSequence(final int start, final int end) {
+            return value.subSequence(start, end);
+        }
+
+        @Override
+        public int compareTo(final RunnableText other) {
+            return value.compareTo(other.value);
+        }
+    }
+
+    /** The two declarations accept exactly the same events, so they do not conflict. */
+    @Test
+    void register_whenIntersectionBoundsDifferOnlyInOrder_registersOneHandler() {
+        final ReorderedBoundsListener listener = new ReorderedBoundsListener();
+        EventBus.create().register(listener).post(new RunnableText("all bounds"));
+        assertEquals(1, listener.calls);
+
+        final List<Object> proxied = new ArrayList<>();
+        final Object proxy = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(),
+                new Class<?>[] { RunnableTextComparable.class, RunnableComparableText.class }, (self, method, args) -> switch (method.getName()) {
+                    case "handle" -> {
+                        proxied.add(args[0]);
+                        yield null;
+                    }
+                    case "hashCode" -> System.identityHashCode(self);
+                    case "equals" -> self == args[0];
+                    default -> "proxy";
+                });
+        EventBus.create().register(proxy).post(new RunnableText("proxy"));
+        assertEquals(1, proxied.size());
+    }
+
+    /** Base is not raw here, so its unannotated override by erasure inherits both bounds instead of widening to Runnable. */
+    @Test
+    void register_whenLocalClassOverridesByErasureInGenericClass_preservesEnclosingBounds(@TempDir final Path directory) throws Exception {
+        final Path classes = compileErasedIntersectionFixtures(directory);
+        try (URLClassLoader loader = new URLClassLoader(new URL[] { classes.toUri().toURL() }, getClass().getClassLoader())) {
+            final Class<?> outer = loader.loadClass("com.landawn.abacus.eventbus.ErasedIntersectionFixtures$LocalOverrideOuter");
+            final List<Object> events = new ArrayList<>();
+            final Object listener = outer.getMethod("listener", List.class).invoke(outer.getConstructor().newInstance(), events);
+            final RunnableText match = new RunnableText("both bounds");
+            final Runnable onlyRunnable = () -> {
+            };
+
+            EventBus.create().register(listener).post(match).post(onlyRunnable);
+
+            assertEquals(List.of(match), events);
+        }
     }
 }

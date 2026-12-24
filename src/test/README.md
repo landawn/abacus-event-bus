@@ -17,14 +17,14 @@ different contracts.
 | Class | Scope |
 | --- | --- |
 | `EventBusTest` | Creation, identifiers, singleton, subscriber queries, counts, and snapshots |
-| `EventBusRegistrationTest` | Registration overloads, validation, ID overrides, identity, replacement, and removal |
+| `EventBusRegistrationTest` | Registration overloads, validation, ID overrides, identity, replacement, removal, and compaction after a burst |
 | `EventBusRoutingTest` | Synchronous delivery, event IDs, type hierarchy, strict matching, payload identity, and subscriber failure isolation |
 | `EventBusFilteringTest` | Synchronous deduplication and interval behavior |
-| `EventBusStickyTest` | Sticky replay, event identity, retained channels, queries, and removal |
+| `EventBusStickyTest` | Sticky replay, event identity, retained channels, queries, removal, and compaction after a burst |
 | `EventBusAsyncDispatchTest` | Public asynchronous posting, filtering before execution, sticky delivery, unregistration, and failure recovery |
 | `EventBusDispatchRegressionTest` | Reentrant and concurrent equality checks during submission rollback |
-| `EventBusDeliveryTest` | Diagnostic error isolation, reentrant deduplication, primitive arrays and void queries |
-| `EventBusReservationTest` | Package-private dispatch, reservation commit/release, failure history, throwable identity, and deterministic completion races |
+| `EventBusDeliveryTest` | Diagnostic error isolation, interrupt status after handler failures and sticky replay, reentrant deduplication, primitive arrays and void queries |
+| `EventBusReservationTest` | Package-private dispatch, reservation commit/release, failure history, throwable identity, deterministic completion races, and an exhaustive check of overlapping submissions |
 | `EventBusExecutorContractTest` | Executor selection, thread modes, worker properties and permissions under a security manager, shutdown hooks, and executor lifetime |
 | `EventBusWorkerIsolationTest` | Worker access-control context, application-defined thread groups, and nested virtual-thread groups |
 | `EventBusConcurrencyTest` | Concurrent registration, sticky delivery, reentrancy, deduplication, and deadlock regressions |
@@ -32,7 +32,7 @@ different contracts.
 | `EventBusGenericTest` | Subscriber discovery, inherited annotations, generic resolution, and overloads |
 | `EventBusDiscoveryRegressionTest` | Compiler bridges, visibility, raw superclasses, generic method bounds and overloads, conflicting event types, and dependent wildcard bounds |
 | `EventBusReflectionTest` | Proxy bridges and unannotated targets, interface order, shared erased methods, bounded type variables, raw and parameterized callbacks, raw superinterfaces, annotation conflicts, generic overloads, and missing optional generic element types |
-| `EventBusClassLoaderTest` | Subscriber and event class-loader retention and optional types in unrelated overloads |
+| `EventBusClassLoaderTest` | Subscriber and event class-loader retention, optional and unlinkable type arguments and bounds, and bytecode shapes javac cannot produce |
 | `EventBusSubIdentifierTest` | Metadata identity and synthetic interval boundaries |
 | `EventBusDiagnosticsTest` | Logging failures, diagnostic formatting, and failure isolation |
 | `SubscribeTest` | Annotation defaults, configured values, Javadoc visibility, retention, and target |

@@ -101,4 +101,20 @@ public abstract class TestBase {
         executor.shutdownNow();
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "Test executor did not terminate");
     }
+
+    /** Swaps in an equal map whose entries cannot be copied, simulating a heap too full for a smaller table. */
+    @SuppressWarnings("unchecked")
+    protected static void replaceWithUncopyableMap(final Object owner, final String fieldName) throws ReflectiveOperationException {
+        final java.lang.reflect.Field field = owner.getClass().getDeclaredField(fieldName);
+        field.setAccessible(true);
+        final java.util.Map<Object, Object> current = (java.util.Map<Object, Object>) field.get(owner);
+        field.set(owner, new java.util.IdentityHashMap<Object, Object>(current) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public java.util.Set<java.util.Map.Entry<Object, Object>> entrySet() {
+                throw new OutOfMemoryError("simulated");
+            }
+        });
+    }
 }
