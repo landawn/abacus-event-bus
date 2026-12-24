@@ -1466,4 +1466,174 @@ public class EventBusDiscoveryRegressionTest extends TestBase {
             assertEquals(0, bus.countOfSubscribers());
         }
     }
+
+    public abstract static class TypedTextHandler<T extends CharSequence> implements Subscriber<T> {
+        final List<Object> events = new ArrayList<>();
+
+        @Override
+        public abstract void on(T event);
+
+        @Subscribe(eventId = "text")
+        public void on(final String event) {
+            events.add(event);
+        }
+    }
+
+    /** on(T) becomes on(String) here, so the inherited overload implements the contract through two bridges. */
+    public static class OverloadedTextHandler extends TypedTextHandler<String> {
+    }
+
+    /** Check the route too. A second, broken bridge can throw AbstractMethodError without recording a delivery. */
+    @Test
+    void register_whenBridgeLeadsToAnotherBridge_usesOnlyFinalMethod() {
+        final OverloadedTextHandler handler = new OverloadedTextHandler();
+        final EventBus bus = EventBus.create().register(handler);
+
+        assertFalse(bus.hasSubscribers(String.class));
+        bus.post("ignored").post("text", "accepted");
+        assertEquals(List.of("accepted"), handler.events);
+
+        // An ID override puts every handler on one channel, where a second registration would deliver twice.
+        handler.events.clear();
+        bus.register(handler, "all").post("all", "once");
+        assertEquals(List.of("once"), handler.events);
+    }
+
+    static class ComparableNumberHandler<T extends Number & Comparable<T>> implements Subscriber<T> {
+        final List<Object> events = new ArrayList<>();
+
+        @Override
+        public void on(final T event) {
+            throw new AssertionError("Overridden");
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    static final class RawNumberHandler extends ComparableNumberHandler {
+        @Override
+        public void on(final Number event) {
+            events.add(event);
+        }
+    }
+
+    /** The override accepts any Number. It is reached through the superclass's bridge, which used to hide it. */
+    @Test
+    void register_whenRawSubclassOverridesThroughInheritedBridge_widensEventType() {
+        final RawNumberHandler handler = new RawNumberHandler();
+        final java.util.concurrent.atomic.AtomicInteger notComparable = new java.util.concurrent.atomic.AtomicInteger(2);
+
+        EventBus.create().register(handler).post(1).post(notComparable).post("ignored");
+
+        assertEquals(List.of(1, notComparable), handler.events);
+    }
+
+    static class BatchHandler<T> {
+        final List<Object> events = new ArrayList<>();
+
+        @Subscribe
+        public void on(final List<T> batch) {
+            events.add(batch);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    static final class RawBatchHandler extends BatchHandler implements Subscriber<List<String>> {
+    }
+
+    @Test
+    void register_whenRawSuperclassImplementsParameterizedContract_deliversOnce() {
+        final RawBatchHandler handler = new RawBatchHandler();
+
+        EventBus.create().register(handler).post(List.of("batch")).post("ignored");
+
+        assertEquals(List.of(List.of("batch")), handler.events);
+    }
+
+    static class HiddenGenericHandler<U> {
+        final List<Object> events = new ArrayList<>();
+
+        @Subscribe(eventId = "inherited")
+        public void handle(final U event) {
+            events.add("inherited:" + event);
+        }
+    }
+
+    public static class GenericMethodBase<T> {
+        final List<Number> events = new ArrayList<>();
+
+        @Subscribe(eventId = "numbers")
+        public <U extends Number> void on(final U event) {
+            events.add(event);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class RawMethodHandler extends GenericMethodBase implements Subscriber<Number> {
+    }
+
+    @Test
+    void register_whenRawSuperclassErasesMethodVariables_usesOnlyInheritedAnnotation() {
+        final RawMethodHandler handler = new RawMethodHandler();
+        final EventBus bus = EventBus.create().register(handler);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(1).post("numbers", 2).register(handler, "override").post("override", 3);
+        assertEquals(List.of(2, 3), handler.events);
+    }
+
+    /** The compiler adds a visibility bridge handle(Object) next to the overload, whose erasure is handle(Number). */
+    public static class GenericOverloadHandler extends HiddenGenericHandler<Number> {
+        @Subscribe(eventId = "overload")
+        public <M extends Number> void handle(final M event) {
+            events.add("overload:" + event);
+        }
+    }
+
+    @Test
+    void register_whenGenericOverloadSitsBesideVisibilityBridge_invokesEachMethodOnItsOwnChannel() {
+        final GenericOverloadHandler handler = new GenericOverloadHandler();
+
+        EventBus.create().register(handler).post("inherited", 1).post("overload", 2);
+
+        assertEquals(List.of("inherited:1", "overload:2"), handler.events);
+    }
+
+    interface BoundedCallback<T> {
+        @Subscribe(eventId = "inherited")
+        void handle(T event);
+    }
+
+    interface BoundedNumberCallback<T extends Number> extends BoundedCallback<T> {
+    }
+
+    interface BoundedTextCallback<T extends CharSequence> extends BoundedCallback<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    static final class AnnotatedRawOverride implements BoundedNumberCallback, BoundedTextCallback {
+        final List<Object> events = new ArrayList<>();
+
+        @Override
+        @Subscribe(eventId = "override")
+        public void handle(final Object event) {
+            events.add(event);
+        }
+    }
+
+    @SuppressWarnings("rawtypes")
+    static final class UnannotatedRawOverride implements BoundedNumberCallback, BoundedTextCallback {
+        @Override
+        public void handle(final Object event) {
+        }
+    }
+
+    /** No event type satisfies both raw interfaces, but that only matters while one of their declarations is in effect. */
+    @Test
+    void register_whenRawInterfacesHaveIncompatibleBounds_requiresAnnotatedOverride() {
+        final AnnotatedRawOverride handler = new AnnotatedRawOverride();
+        final EventBus bus = EventBus.create().register(handler).post("inherited", 1).post("override", 2).post("override", "text");
+        assertEquals(List.of(2, "text"), handler.events);
+
+        assertThrows(IllegalArgumentException.class, () -> bus.register(new UnannotatedRawOverride()));
+        assertEquals(1, bus.countOfSubscribers());
+    }
 }

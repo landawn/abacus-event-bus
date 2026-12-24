@@ -30,6 +30,7 @@ import org.objectweb.asm.ClassVisitor;
 import org.objectweb.asm.ClassWriter;
 import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 import com.landawn.abacus.TestBase;
 
@@ -321,9 +322,11 @@ public class EventBusClassLoaderTest extends TestBase {
                 super.visitEnd();
             }
         }, 0);
-        byte[] bytes = writer.toByteArray();
-        String name = reader.getClassName();
-        Class<?> type = new ClassLoader(EventBusClassLoaderTest.class.getClassLoader()) {
+        return defineWithResource(reader.getClassName(), writer.toByteArray(), exposeBytecode).getConstructor().newInstance();
+    }
+
+    private static Class<?> defineWithResource(String name, byte[] bytes, boolean exposeBytecode) {
+        return new ClassLoader(EventBusClassLoaderTest.class.getClassLoader()) {
             @Override
             public InputStream getResourceAsStream(String resource) {
                 if (resource.equals(name + ".class")) {
@@ -333,10 +336,9 @@ public class EventBusClassLoaderTest extends TestBase {
             }
 
             Class<?> define() {
-                return defineClass(name, bytes, 0, bytes.length);
+                return defineClass(name.replace('/', '.'), bytes, 0, bytes.length);
             }
         }.define();
-        return type.getConstructor().newInstance();
     }
 
     @ParameterizedTest
@@ -426,6 +428,10 @@ public class EventBusClassLoaderTest extends TestBase {
                 definitions.put(name, input.readAllBytes());
             }
         }
+        return definingLoader(unavailable, definitions);
+    }
+
+    private static ClassLoader definingLoader(Class<?> unavailable, Map<String, byte[]> definitions) {
         return new ClassLoader(EventBusClassLoaderTest.class.getClassLoader()) {
             @Override
             protected Class<?> loadClass(String requested, boolean resolve) throws ClassNotFoundException {
@@ -706,5 +712,368 @@ public class EventBusClassLoaderTest extends TestBase {
                 .of(InheritedDefault.class, InheritedDefaultWithOverload.class, OwnMethodWithOverload.class, AnnotatedMethodWithOverload.class,
                         InheritedAnnotated.class, InheritedAnnotatedWithOverload.class, InheritedDependent.class, UnannotatedOverloads.class)
                 .flatMap(fixture -> Stream.of(Arguments.of(fixture, MissingRoot.class), Arguments.of(fixture, OptionalInterface.class)));
+    }
+
+    public static class NumberRelay<N extends Number> extends NumericFixture implements Subscriber<N> {
+        @Override
+        public void on(N event) {
+            received.add(event);
+        }
+    }
+
+    public static class IntegerRelay extends NumberRelay<Integer> {
+        @Override
+        @Subscribe(eventId = "id")
+        public void on(Integer event) {
+            received.add(event);
+        }
+    }
+
+    public interface Counter extends Subscriber<Integer> {
+        void record(int value);
+
+        @Override
+        @Subscribe(eventId = "boxed")
+        default void on(Integer event) {
+            record(event);
+        }
+
+        @Subscribe(eventId = "primitive")
+        default void on(int event) {
+            record(-event);
+        }
+    }
+
+    public static class DefaultCounter extends NumericFixture implements Counter {
+        @Override
+        public void record(int value) {
+            received.add(value);
+        }
+    }
+
+    public static class GenericTextHandler<T> extends NumericFixture {
+        @Subscribe(eventId = "base")
+        public void on(T event) {
+            received.add("base:" + event);
+        }
+    }
+
+    public static class TaggedTextHandler<X> extends GenericTextHandler<String> {
+        @Override
+        @Subscribe(eventId = "id")
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class RawTextHandler extends TaggedTextHandler implements Subscriber<String> {
+    }
+
+    /**
+     * Gives a fixture the bridges that the Eclipse compiler generates. This suite is normally compiled by javac, which
+     * repeats an inherited on(Object) bridge in every subclass and calls inherited methods with invokespecial.
+     *
+     * @param target the type named as owner of the bridged method, or {@code null} to only drop the class's own bridge
+     */
+    private static Object withEclipseBridge(Class<?> fixture, Class<?> target, Class<?> parameter) throws Exception {
+        return withEclipseBridge(fixture, target, parameter, Object.class);
+    }
+
+    private static Object withEclipseBridge(Class<?> fixture, Class<?> target, Class<?> parameter, Class<?> omitted) throws Exception {
+        String name = fixture.getName().replace('.', '/');
+        String omittedDescriptor = Type.getMethodDescriptor(Type.VOID_TYPE, Type.getType(omitted));
+        ClassReader reader;
+        try (InputStream input = fixture.getResourceAsStream("/" + name + ".class")) {
+            reader = new ClassReader(input);
+        }
+        ClassWriter writer = new ClassWriter(reader, 0);
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String method, String descriptor, String signature, String[] exceptions) {
+                boolean ownBridge = (access & Opcodes.ACC_BRIDGE) != 0 && method.equals("on") && descriptor.equals(omittedDescriptor);
+                return ownBridge ? null : super.visitMethod(access, method, descriptor, signature, exceptions);
+            }
+
+            @Override
+            public void visitEnd() {
+                if (target != null) {
+                    MethodVisitor bridge = super.visitMethod(Opcodes.ACC_PUBLIC | Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC, "on", "(Ljava/lang/Object;)V",
+                            null, null);
+                    bridge.visitCode();
+                    bridge.visitVarInsn(Opcodes.ALOAD, 0);
+                    bridge.visitVarInsn(Opcodes.ALOAD, 1);
+                    bridge.visitTypeInsn(Opcodes.CHECKCAST, Type.getInternalName(parameter));
+                    bridge.visitMethodInsn(target.isInterface() ? Opcodes.INVOKEINTERFACE : Opcodes.INVOKEVIRTUAL, Type.getInternalName(target), "on",
+                            Type.getMethodDescriptor(Type.VOID_TYPE, Type.getType(parameter)), target.isInterface());
+                    bridge.visitInsn(Opcodes.RETURN);
+                    bridge.visitMaxs(2, 2);
+                    bridge.visitEnd();
+                }
+                super.visitEnd();
+            }
+        }, 0);
+        return defineWithResource(name, writer.toByteArray(), true).getConstructor().newInstance();
+    }
+
+    /** Force the missing on(CharSequence) bridge even when the suite is compiled with javac. */
+    @Test
+    void register_whenBridgeEndsAtAbstractMethod_invokesSpecializedOverloadDirectly() throws Exception {
+        EventBusDiscoveryRegressionTest.TypedTextHandler<?> handler = (EventBusDiscoveryRegressionTest.TypedTextHandler<?>) withEclipseBridge(
+                EventBusDiscoveryRegressionTest.OverloadedTextHandler.class, null, null, CharSequence.class);
+        EventBus bus = EventBus.create().register(handler);
+        assertTrue(bus.subscribers(String.class).isEmpty());
+        bus.post("ignored").post("text", "accepted").register(handler, "all").post("all", "once");
+        assertEquals(List.of("accepted", "once"), handler.events);
+    }
+
+    public abstract static class TextRelay<T extends CharSequence> extends NumericFixture implements Subscriber<T> {
+        @Override
+        public abstract void on(T event);
+
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    public static class StringRelay extends TextRelay<String> {
+    }
+
+    @Test
+    void register_whenUnannotatedBridgeEndsAtAbstractMethod_usesConcreteOverload() throws Exception {
+        NumericFixture relay = (NumericFixture) withEclipseBridge(StringRelay.class, null, null, CharSequence.class);
+        EventBus.create().register(relay).post(new StringBuilder("ignored")).post("accepted");
+        assertEquals(List.of("accepted"), relay.received);
+    }
+
+    /** on(Object) calls on(Number), which IntegerRelay bridges to on(Integer). Its annotation must govern the whole chain. */
+    @Test
+    void register_whenEclipseOmitsRepeatedBridge_usesOnlyOverride() throws Exception {
+        NumericFixture relay = (NumericFixture) withEclipseBridge(IntegerRelay.class, null, null);
+        EventBus bus = EventBus.create().register(relay);
+
+        assertTrue(bus.subscribers(Integer.class).isEmpty());
+        bus.post(1).post("id", 2);
+        assertEquals(List.of(2), relay.received);
+
+        relay.received.clear();
+        bus.register(relay, "all").post("all", 3);
+        assertEquals(List.of(3), relay.received);
+    }
+
+    @Test
+    void register_whenEclipseBridgeCallsInterfaceDefault_keepsPrimitiveAndBoxedHandlers() throws Exception {
+        NumericFixture counter = (NumericFixture) withEclipseBridge(DefaultCounter.class, Counter.class, Integer.class);
+
+        EventBus.create().register(counter).post(1).post("boxed", 2).post("primitive", 3);
+
+        assertEquals(List.of(2, -3), counter.received);
+    }
+
+    /** Erasing the raw superclass hides that its own on(Object) is already a bridge to on(String). */
+    @Test
+    void register_whenEclipseBridgesRawSuperclassAgain_usesOnlyOverride() throws Exception {
+        NumericFixture handler = (NumericFixture) withEclipseBridge(RawTextHandler.class, TaggedTextHandler.class, String.class);
+
+        EventBus.create().register(handler).post("base", "ignored").post("id", "accepted");
+
+        assertEquals(List.of("accepted"), handler.received);
+    }
+
+    public abstract static class OptionalService {
+        public Object listener;
+    }
+
+    public static class ConstructorService extends OptionalService {
+        public ConstructorService() {
+            this(null);
+        }
+
+        ConstructorService(DisposableEvent optional) {
+            listener = new NumericFixture() {
+                @Subscribe
+                public void on(String event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    public static class MethodService extends OptionalService {
+        public MethodService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(DisposableEvent optional) {
+            return new NumericFixture() {
+                @Subscribe
+                public void on(String event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    /** An optional dependency passed as null need not be on the class path, although reflection resolves it for the enclosing member. */
+    @ParameterizedTest
+    @ValueSource(classes = { ConstructorService.class, MethodService.class })
+    void register_whenEnclosingMemberMentionsMissingClass_registersListener(Class<? extends OptionalService> service) throws Exception {
+        Class<?> listenerType = service.getConstructor().newInstance().listener.getClass();
+        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusClassLoaderTest.class, OptionalService.class, service, listenerType);
+        Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
+        Object listener = instance.getClass().getField("listener").get(instance);
+
+        EventBus.create().register(listener).post("accepted").post(1);
+
+        assertEquals(List.of("accepted"), ((NumericFixture) listener).received);
+    }
+
+    public static class BoundedMethodService extends OptionalService {
+        public BoundedMethodService() {
+            listener = listener(null);
+        }
+
+        private static <T extends Number & Comparable<T>> Object listener(DisposableEvent optional) {
+            return new NumericFixture() {
+                @Subscribe(intervalMillis = 60_000)
+                public void on(T event) {
+                    received.add(event.compareTo(event));
+                }
+            };
+        }
+    }
+
+    public static class BoundedConstructorService extends OptionalService {
+        public BoundedConstructorService() {
+            this(null);
+        }
+
+        <T extends Number & Comparable<T>> BoundedConstructorService(DisposableEvent optional) {
+            listener = new NumericFixture() {
+                // The method's own type parameter must not mask its dependency on the enclosing T.
+                @Subscribe(intervalMillis = 60_000)
+                public <U> void on(T event) {
+                    received.add(event.compareTo(event));
+                }
+            };
+        }
+    }
+
+    /** Erasing the lexical T to Number would accept AtomicInteger and consume the next valid event's interval. */
+    @ParameterizedTest
+    @ValueSource(classes = { BoundedMethodService.class, BoundedConstructorService.class })
+    void register_whenMissingEnclosingMemberHidesIntersection_failsBeforeRegistering(Class<? extends OptionalService> service) throws Exception {
+        NumericFixture available = (NumericFixture) service.getConstructor().newInstance().listener;
+        EventBus.create().register(available).post(new java.util.concurrent.atomic.AtomicInteger(1)).post(2);
+        assertEquals(List.of(0), available.received);
+
+        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusClassLoaderTest.class, OptionalService.class, service, available.getClass());
+        Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
+        Object listener = instance.getClass().getField("listener").get(instance);
+        EventBus bus = EventBus.create();
+        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    public static class MarkedHandler extends NumericFixture implements Marker<String> {
+        @Subscribe
+        public void on(List<String> event) {
+            received.add(event);
+        }
+    }
+
+    public static class MarkedSubscriber extends NumericFixture implements Marker<String>, Subscriber<String> {
+        @Override
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    /** Without its outer class, a reloaded nested interface fails with IncompatibleClassChangeError when its type parameters are read. */
+    @Test
+    void register_whenNestedInterfaceIsLoadedWithoutOuterClass_routesByImplementation() throws Exception {
+        ClassLoader loader = fixtureLoader(null, Marker.class, MarkedHandler.class, MarkedSubscriber.class);
+        assertMarkedFixturesRoute(loader);
+    }
+
+    /** Adding a type parameter is binary compatible, but older subclasses then have the wrong number of type arguments. */
+    @Test
+    void register_whenInterfaceGainedTypeParameter_routesByImplementation() throws Exception {
+        String name = Marker.class.getName().replace('.', '/');
+        ClassWriter marker = new ClassWriter(0);
+        marker.visit(Opcodes.V21, Opcodes.ACC_PUBLIC | Opcodes.ACC_INTERFACE | Opcodes.ACC_ABSTRACT, name,
+                "<T:Ljava/lang/Object;U:Ljava/lang/Object;>Ljava/lang/Object;", "java/lang/Object", null);
+        marker.visitEnd();
+        Map<String, byte[]> definitions = new HashMap<>();
+        definitions.put(Marker.class.getName(), marker.toByteArray());
+        for (Class<?> fixture : List.of(MarkedHandler.class, MarkedSubscriber.class)) {
+            try (InputStream input = fixture.getResourceAsStream("/" + fixture.getName().replace('.', '/') + ".class")) {
+                definitions.put(fixture.getName(), input.readAllBytes());
+            }
+        }
+        ClassLoader loader = definingLoader(null, definitions);
+        assertThrows(java.lang.reflect.MalformedParameterizedTypeException.class, loader.loadClass(MarkedHandler.class.getName())::getGenericInterfaces);
+        assertMarkedFixturesRoute(loader);
+    }
+
+    private static void assertMarkedFixturesRoute(ClassLoader loader) throws Exception {
+        NumericFixture handler = (NumericFixture) loader.loadClass(MarkedHandler.class.getName()).getConstructor().newInstance();
+        EventBus.create().register(handler).post("ignored").post(List.of("accepted"));
+        assertEquals(List.of(List.of("accepted")), handler.received);
+
+        NumericFixture subscriber = (NumericFixture) loader.loadClass(MarkedSubscriber.class.getName()).getConstructor().newInstance();
+        EventBus.create().register(subscriber).post(1).post("accepted");
+        assertEquals(List.of("accepted"), subscriber.received);
+    }
+
+    public static class UnrelatedOwner<T> {
+        public class Base extends NumericFixture {
+        }
+    }
+
+    public static class UnrelatedWildcardHandler extends UnrelatedOwner<? extends OptionalSubtype>.Base {
+        public UnrelatedWildcardHandler() {
+            new UnrelatedOwner<OptionalSubtype>().super();
+        }
+
+        @Subscribe
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { DisposableEvent.class, OptionalSubtype.class })
+    void register_whenHandlerIgnoresMissingWildcardBoundOfOwner_registersHandler(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusClassLoaderTest.class, OptionalSubtype.class, UnrelatedOwner.class, UnrelatedOwner.Base.class,
+                UnrelatedWildcardHandler.class);
+        NumericFixture handler = (NumericFixture) loader.loadClass(UnrelatedWildcardHandler.class.getName()).getConstructor().newInstance();
+
+        EventBus.create().register(handler).post("accepted").post(1);
+
+        assertEquals(List.of("accepted"), handler.received);
+    }
+
+    public static class OverloadedText extends NumericFixture implements Subscriber<String>, Marker<DisposableEvent> {
+        @Override
+        public void on(String event) {
+            received.add(event);
+        }
+
+        @Subscribe(eventId = "number")
+        public void on(Integer event) {
+            received.add(event);
+        }
+    }
+
+    /** Reflection sees two candidates for the erased contract. The bridge's bytecode names the right one. */
+    @Test
+    void register_whenTypeArgumentsAreLostAndOverloadsCompete_followsBridge() throws Exception {
+        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusClassLoaderTest.class, Marker.class, OverloadedText.class);
+        NumericFixture listener = (NumericFixture) loader.loadClass(OverloadedText.class.getName()).getConstructor().newInstance();
+
+        EventBus.create().register(listener).post("text").post(1).post("number", 2).post("number", "ignored");
+
+        assertEquals(List.of("text", 2), listener.received);
     }
 }

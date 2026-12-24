@@ -47,7 +47,8 @@ import com.landawn.abacus.util.ThreadMode;
  * }</pre>
  *
  * <p>Registration scans the class, its superclasses and its interfaces. The most specific annotated
- * declaration of an overridden method supplies its settings. An annotated class method takes precedence
+ * declaration of an overridden method supplies its settings, so overriding a handler without repeating the
+ * annotation keeps the subscription. An annotated class method takes precedence
  * over interface declarations. If unrelated interfaces specify different settings or resolved event
  * types for one handler, annotate the override to resolve the conflict.
  * A {@link Subscriber} implementation can annotate its {@link Subscriber#on(Object) on}
@@ -55,7 +56,10 @@ import com.landawn.abacus.util.ThreadMode;
  *
  * <p>Registration throws {@link IllegalArgumentException} for annotated static or non-public class
  * methods, for annotated public instance methods with zero or multiple parameters, and for
- * unsupported {@link #threadMode()} values. It ignores static and private interface methods. Each
+ * unsupported {@link #threadMode()} values. It ignores static and private interface methods. Reflection
+ * can throw {@link NoClassDefFoundError} if an erased parameter or return type cannot be loaded, even
+ * for an unannotated private method. A missing generic argument such as the element type of a
+ * {@code List} can still allow routing by the raw class. Each
  * matching method on the same subscriber receives a separate delivery, even if their event types
  * overlap.</p>
  *
@@ -65,13 +69,12 @@ import com.landawn.abacus.util.ThreadMode;
  * executor. Suppressed events leave the history unchanged. Registering the same instance again
  * resets its history. Accepted callbacks can overlap or run out of order.</p>
  *
- * <p>A callback that throws still counts as an attempt. If submission throws before delivery
- * begins, the bus rolls back the filter history for that attempt. While submission is in progress,
- * concurrent posts observe the speculative state: other posts may be suppressed and are not retried
- * after a rejection, and with {@link #deduplicate()} an event equal to the last committed event can
- * be admitted if a concurrent intervening submission is later rejected. A task the executor silently
- * discards still counts. See {@link EventBus#post(String, Object)} for tasks that run after a
- * submission failure.</p>
+ * <p>A callback that throws still counts as an attempt, and so does a task that the executor silently
+ * discards. If submission throws before delivery begins, the bus rolls back the filter history for that
+ * attempt. Until then, concurrent posts are filtered as though the submission had succeeded, and a post
+ * suppressed this way is not retried. With {@link #deduplicate()}, two equal events can therefore be
+ * delivered in a row if a different event accepted between them is later rejected. See
+ * {@link EventBus#post(String, Object)} for tasks that run after a submission failure.</p>
  *
  * @see EventBus#register(Object, String, ThreadMode)
  * @see Subscriber
@@ -149,9 +152,7 @@ public @interface Subscribe {
      *
      * <p>For distinct instances the bus tests {@code incoming.equals(previous)}. The comparison
      * runs outside the handler lock and can repeat if a concurrent or reentrant post changes
-     * the previous event. With asynchronous delivery, a concurrent post arriving while an
-     * intervening submission is still in flight can be admitted even if that intervening submission
-     * is subsequently rejected. If the comparison throws an exception, the bus logs it and skips this
+     * the previous event. If the comparison throws an exception, the bus logs it and skips this
      * handler without recording the incoming event.
      * An {@link Error} from the comparison propagates to the caller and stops the remaining deliveries.</p>
      *

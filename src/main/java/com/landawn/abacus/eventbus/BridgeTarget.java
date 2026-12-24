@@ -17,7 +17,9 @@ package com.landawn.abacus.eventbus;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.objectweb.asm.ClassReader;
 import org.objectweb.asm.ClassVisitor;
@@ -29,17 +31,23 @@ import org.objectweb.asm.Type;
 final class BridgeTarget extends ClassVisitor {
     private final Method bridge;
     private final String owner;
+    /** Internal names of the classes and interfaces that the bridge can name as the owner of its target. */
+    private final Set<String> targetOwners = new HashSet<>();
     private String targetDescriptor;
     private boolean ambiguous;
 
-    private BridgeTarget(final Method bridge) {
+    private BridgeTarget(final Method bridge, final List<Method> implementations) {
         super(Opcodes.ASM9);
         this.bridge = bridge;
         owner = Type.getInternalName(bridge.getDeclaringClass());
+        targetOwners.add(owner);
+        for (final Method implementation : implementations) {
+            targetOwners.add(Type.getInternalName(implementation.getDeclaringClass()));
+        }
     }
 
     static Method resolve(final Method bridge, final List<Method> implementations) {
-        final BridgeTarget visitor = new BridgeTarget(bridge);
+        final BridgeTarget visitor = new BridgeTarget(bridge, implementations);
         final String failure = "Cannot identify the overload invoked by " + bridge;
         try (InputStream stream = bridge.getDeclaringClass().getResourceAsStream("/" + visitor.owner + ".class")) {
             if (stream != null) {
@@ -72,8 +80,9 @@ final class BridgeTarget extends ClassVisitor {
         return new MethodVisitor(Opcodes.ASM9) {
             @Override
             public void visitMethodInsn(final int opcode, final String targetOwner, final String targetName, final String target, final boolean isInterface) {
-                // javac uses invokespecial for an inherited implementation. Ignore static unboxing helpers.
-                if (name.equals(targetName) && (opcode == Opcodes.INVOKESPECIAL || (opcode != Opcodes.INVOKESTATIC && owner.equals(targetOwner)))) {
+                // javac calls an inherited implementation with invokespecial. The Eclipse compiler can instead use
+                // invokevirtual or invokeinterface on the type that declares it. Ignore static unboxing helpers.
+                if (name.equals(targetName) && (opcode == Opcodes.INVOKESPECIAL || (opcode != Opcodes.INVOKESTATIC && targetOwners.contains(targetOwner)))) {
                     ambiguous |= targetDescriptor != null && !targetDescriptor.equals(target);
                     targetDescriptor = target;
                 }

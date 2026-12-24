@@ -2,10 +2,13 @@ package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
@@ -16,13 +19,16 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.appender.AppenderLoggingException;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
+import org.apache.logging.log4j.core.filter.AbstractFilter;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ThreadMode;
@@ -94,6 +100,95 @@ public class EventBusDiagnosticsTest extends TestBase {
 
             assertEquals(1, healthy.events.size());
             assertSame(cyclic, healthy.events.get(0));
+        });
+    }
+
+    /** An appender configured with ignoreExceptions=false throws out of the logging call. */
+    @Test
+    void lifecycle_whenDebugAppenderThrows_registersFiltersAndUnregisters() {
+        withLogs(Level.DEBUG, Level.DEBUG, logs -> {
+            EventBus bus = EventBus.create();
+            List<Object> received = new ArrayList<>();
+            Object subscriber = new Object() {
+                @Subscribe(deduplicate = true)
+                public void on(String event) {
+                    received.add(event);
+                }
+            };
+
+            assertDoesNotThrow(() -> bus.register(subscriber));
+            assertDoesNotThrow(() -> bus.post("event").post("event"));
+            assertDoesNotThrow(() -> bus.unregister(subscriber));
+            bus.post("after removal");
+
+            assertEquals(List.of("event"), received);
+            assertEquals(0, bus.countOfSubscribers());
+            assertTrue(logs.stream().noneMatch(log -> log.getLevel() == Level.ERROR), "A suppressed event is not a failure");
+            assertTrue(logs.stream().anyMatch(log -> log.getMessage().getFormattedMessage().startsWith("Unregistering subscriber:")));
+        });
+    }
+
+    @Test
+    void lifecycle_whenDebugLevelCheckThrows_registersFiltersAndUnregisters() {
+        withLogs(Level.DEBUG, logs -> {
+            final var config = ((LoggerContext) LogManager.getContext(false)).getConfiguration();
+            final var filter = new AbstractFilter() {
+                int failures;
+
+                @Override
+                public Result filter(org.apache.logging.log4j.core.Logger logger, Level level, org.apache.logging.log4j.Marker marker, String message,
+                        Object... params) {
+                    if (level == Level.DEBUG && EventBus.class.getName().equals(logger.getName())) {
+                        failures++;
+                        throw new IllegalStateException("debug level check");
+                    }
+                    return Result.NEUTRAL;
+                }
+            };
+            config.addFilter(filter);
+            try {
+                List<String> received = new ArrayList<>();
+                Object listener = new Object() {
+                    @Subscribe(deduplicate = true)
+                    public void on(String event) {
+                        received.add(event);
+                    }
+                };
+                EventBus bus = EventBus.create().register(listener).post("first").post("first").unregister(listener);
+                assertEquals(List.of("first"), received);
+                assertEquals(0, bus.countOfSubscribers());
+                assertTrue(filter.failures >= 4);
+                assertTrue(logs.stream().noneMatch(log -> log.getLevel() == Level.ERROR));
+            } finally {
+                config.removeFilter(filter);
+            }
+        });
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void post_whenWrapperCausesFormACycle_continuesWithoutInterrupting(boolean selfReference) {
+        // Disable backend exception formatting to exercise only the bus's cause traversal.
+        withLogs(Level.OFF, logs -> {
+            var failure = new UndeclaredThrowableException(null) {
+                private static final long serialVersionUID = 1L;
+                final Throwable next = selfReference ? this : new InvocationTargetException(this);
+                int reads;
+
+                @Override
+                public Throwable getCause() {
+                    if (++reads > 20) {
+                        throw new AssertionError("Unbounded traversal");
+                    }
+                    return next;
+                }
+            };
+            List<String> received = new ArrayList<>();
+            EventBus.create().register((Subscriber<String>) event -> {
+                throw failure;
+            }, "id").register((Subscriber<String>) received::add, "id").post("id", "event");
+            assertFalse(Thread.interrupted());
+            assertEquals(List.of("event"), received);
         });
     }
 
@@ -334,6 +429,11 @@ public class EventBusDiagnosticsTest extends TestBase {
     }
 
     private static void withLogs(Level level, Consumer<List<LogEvent>> test) {
+        withLogs(level, null, test);
+    }
+
+    /** Captures the log. If {@code failingLevel} is not null, logging at that level throws from the caller's logging statement. */
+    private static void withLogs(Level level, Level failingLevel, Consumer<List<LogEvent>> test) {
         LoggerContext context = (LoggerContext) LogManager.getContext(false);
         var configuration = context.getConfiguration();
         String name = EventBus.class.getName();
@@ -343,6 +443,9 @@ public class EventBusDiagnosticsTest extends TestBase {
             @Override
             public void append(LogEvent event) {
                 events.add(event.toImmutable());
+                if (event.getLevel() == failingLevel) {
+                    throw new AppenderLoggingException("expected appender failure");
+                }
             }
         };
         appender.start();

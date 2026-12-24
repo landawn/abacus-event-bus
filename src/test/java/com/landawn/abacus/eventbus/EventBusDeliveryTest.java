@@ -7,6 +7,8 @@ import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CountDownLatch;
@@ -18,6 +20,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -226,6 +229,80 @@ public class EventBusDeliveryTest extends TestBase {
         }, "id").post("id", "event");
 
         assertFalse(Thread.interrupted());
+    }
+
+    /** A blocking executor or equals() can throw it too, without declaring it, from Kotlin or a sneaky throw. */
+    @ParameterizedTest(name = "replay={0}, fromEquals={1}")
+    @CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+    void dispatch_whenSubmissionOrEqualityIsInterrupted_restoresInterruptStatus(boolean replay, boolean fromEquals) {
+        EventBus bus = EventBus.create("interrupted", task -> {
+            if (!fromEquals) {
+                InterruptedSubscriber.throwUnchecked(new InterruptedException("submission cancelled"));
+            }
+            task.run();
+        });
+        Object subscriber = new Object() {
+            @Subscribe(sticky = true, deduplicate = true)
+            public void on(InterruptedEquality event) {
+            }
+        };
+        if (replay) {
+            // The second replayed event is compared with the first, whichever order they arrive in.
+            bus.postSticky(new InterruptedEquality()).postSticky(new InterruptedEquality());
+        } else {
+            bus.register(subscriber, ThreadMode.THREAD_POOL_EXECUTOR);
+        }
+        boolean interrupted;
+        try {
+            if (replay) {
+                bus.register(subscriber, ThreadMode.THREAD_POOL_EXECUTOR);
+            } else {
+                bus.post(new InterruptedEquality()).post(new InterruptedEquality());
+            }
+        } finally {
+            interrupted = Thread.interrupted();
+        }
+        assertTrue(interrupted, "The dispatching thread must still observe its interruption");
+    }
+
+    private static final class InterruptedEquality {
+        @Override
+        public boolean equals(Object other) {
+            InterruptedSubscriber.throwUnchecked(new InterruptedException("comparison cancelled"));
+            return false;
+        }
+
+        @Override
+        public int hashCode() {
+            return 1;
+        }
+    }
+
+    public interface InterruptibleListener {
+        @Subscribe
+        void on(String event);
+    }
+
+    /** A proxy has to wrap a checked exception that its interface does not declare. */
+    @ParameterizedTest(name = "reflectiveTarget={0}, subscriberContract={1}")
+    @CsvSource({ "false, false", "false, true", "true, false", "true, true" })
+    void post_whenProxyHandlerIsInterrupted_restoresInterruptStatus(boolean reflectiveTarget, boolean subscriberContract) {
+        Class<?> contract = subscriberContract ? Subscriber.class : InterruptibleListener.class;
+        Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { contract }, (self, method, args) -> {
+            if (method.getDeclaringClass() == Object.class) {
+                return "proxy"; // Only toString() is called, to describe the failed handler.
+            }
+            InterruptedException failure = new InterruptedException("cancelled");
+            throw reflectiveTarget ? new InvocationTargetException(failure) : failure;
+        });
+        EventBus bus = EventBus.create().register(proxy, "id");
+        boolean interrupted;
+        try {
+            bus.post("id", "event");
+        } finally {
+            interrupted = Thread.interrupted();
+        }
+        assertTrue(interrupted);
     }
 
     /** The status is restored in a finally block because describing or logging the failure can itself fail. */

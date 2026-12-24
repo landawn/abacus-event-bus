@@ -386,11 +386,13 @@ public class EventBusExecutorContractTest extends TestBase {
         }
     }
 
-    @Test
-    void shutdown_whenOneExecutorThrows_continuesShuttingDownAndAwaitingOthers() throws InterruptedException {
+    @ParameterizedTest(name = "error={0}")
+    @ValueSource(booleans = { false, true })
+    void shutdown_whenOneExecutorThrows_continuesShuttingDownAndAwaitingOthers(boolean error) throws InterruptedException {
         LifecycleExecutor failing = new LifecycleExecutor();
         LifecycleExecutor healthy = new LifecycleExecutor();
         failing.failShutdown = true;
+        failing.failWithError = error;
         EventBus.create("failing-shutdown", failing);
         EventBus.create("healthy-shutdown", healthy);
         try {
@@ -429,10 +431,12 @@ public class EventBusExecutorContractTest extends TestBase {
         }
     }
 
-    @Test
-    void shutdown_whenAwaitTerminationThrows_stillAwaitsOtherExecutors() throws InterruptedException {
+    @ParameterizedTest(name = "error={0}")
+    @ValueSource(booleans = { false, true })
+    void shutdown_whenAwaitTerminationThrows_stillAwaitsOtherExecutors(boolean error) throws InterruptedException {
         LifecycleExecutor failing = new LifecycleExecutor();
         failing.failAwait = true;
+        failing.failWithError = error;
         List<LifecycleExecutor> healthy = new ArrayList<>();
         EventBus.create("failing-await", failing);
         for (int i = 0; i < 4; i++) {
@@ -1479,6 +1483,8 @@ public class EventBusExecutorContractTest extends TestBase {
     private static final class LifecycleExecutor extends AbstractExecutorService {
         boolean failShutdown;
         boolean failAwait;
+        /** Fail with a LinkageError, as a lifecycle callback does once its application's classes are gone. */
+        boolean failWithError;
         boolean interruptAwait;
         boolean shutdown;
         int shutdownCalls;
@@ -1488,6 +1494,7 @@ public class EventBusExecutorContractTest extends TestBase {
         public void shutdown() {
             shutdownCalls++;
             if (failShutdown) {
+                failIfError();
                 throw new RejectedExecutionException("expected shutdown failure");
             }
             shutdown = true;
@@ -1519,9 +1526,16 @@ public class EventBusExecutorContractTest extends TestBase {
                 throw new InterruptedException("expected termination interruption");
             }
             if (failAwait) {
+                failIfError();
                 throw new IllegalStateException("expected await failure: lifecycle managed elsewhere");
             }
             return isTerminated();
+        }
+
+        private void failIfError() {
+            if (failWithError) {
+                throw new NoClassDefFoundError("expected lifecycle failure");
+            }
         }
 
         @Override

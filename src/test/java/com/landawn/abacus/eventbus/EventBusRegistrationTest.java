@@ -16,6 +16,7 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
@@ -611,5 +612,179 @@ public class EventBusRegistrationTest extends TestBase {
 
         assertEquals(8, eventBus.countOfSubscribers());
         assertEquals(subscribers.subList(0, 8), eventBus.subscribers(eventId, String.class));
+    }
+
+    public static class TwoChannelHandler {
+        final List<String> received = new ArrayList<>();
+
+        @Subscribe(eventId = "first")
+        public void onFirst(final String event) {
+            received.add("first:" + event);
+        }
+
+        @Subscribe(eventId = "second")
+        public void onSecond(final String event) {
+            received.add("second:" + event);
+        }
+    }
+
+    /** A failed attempt must leave neither a subscriber nor a route, whether the caller retries or removes it. */
+    @ParameterizedTest(name = "handlers={0}, retry={1}")
+    @CsvSource({ "1, false", "1, true", "2, false", "2, true" })
+    void register_whenRouteCreationRunsOutOfMemory_allowsRetryAndRemoval(final int handlers, final boolean retry) throws Exception {
+        final java.lang.reflect.Field routes = EventBus.class.getDeclaredField("routes");
+        routes.setAccessible(true);
+        final Object original = routes.get(eventBus);
+        routes.set(eventBus, new java.util.concurrent.ConcurrentHashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object computeIfAbsent(final Object key, final java.util.function.Function<? super Object, ?> mapping) {
+                throw new OutOfMemoryError("simulated");
+            }
+        });
+        final StringSubscriber single = new StringSubscriber();
+        final TwoChannelHandler pair = new TwoChannelHandler();
+        final Object subscriber = handlers == 1 ? single : pair;
+        final String eventId = handlers == 1 ? "first" : null;
+        assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber, eventId));
+        routes.set(eventBus, original);
+        assertEquals(0, eventBus.countOfSubscribers());
+        assertFalse(eventBus.hasAnySubscribers(String.class));
+
+        if (retry) {
+            eventBus.register(subscriber, eventId);
+            assertEquals(1, eventBus.countOfSubscribers());
+            assertEquals(List.of(subscriber), eventBus.allSubscribers());
+            eventBus.post("first", "event").post("second", "event");
+            assertEquals(handlers == 1 ? List.of("event") : List.of("first:event", "second:event"), handlers == 1 ? single.receivedEvents : pair.received);
+        }
+
+        eventBus.unregister(subscriber);
+        assertEquals(0, eventBus.countOfSubscribers());
+        assertEquals(List.of(), eventBus.allSubscribers());
+        assertFalse(eventBus.hasAnySubscribers(String.class));
+        assertFalse(eventBus.hasSubscribers("first", String.class));
+    }
+
+    @Test
+    void register_whenSecondRouteFails_rollsBackBeforeUnrelatedReplacement() throws Exception {
+        final java.lang.reflect.Field routes = EventBus.class.getDeclaredField("routes");
+        routes.setAccessible(true);
+        final var failing = new java.util.concurrent.ConcurrentHashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object computeIfAbsent(final Object key, final java.util.function.Function<? super Object, ?> mapping) {
+                if (size() == 1 && !containsKey(key)) {
+                    throw new OutOfMemoryError("second route");
+                }
+                return super.computeIfAbsent(key, mapping);
+            }
+        };
+        routes.set(eventBus, failing);
+        final IntegerHandler existing = new IntegerHandler();
+        final TwoChannelHandler pair = new TwoChannelHandler();
+        eventBus.register(existing);
+        assertThrows(OutOfMemoryError.class, () -> eventBus.register(pair));
+        assertTrue(failing.isEmpty());
+        eventBus.register(existing);
+        assertEquals(1, eventBus.countOfSubscribers());
+        assertEquals(List.of(existing), eventBus.allSubscribers());
+        assertFalse(eventBus.hasAnySubscribers(String.class));
+        eventBus.post("first", "ignored").post("second", "ignored");
+        assertTrue(pair.received.isEmpty());
+    }
+
+    @Test
+    void register_whenMovingToNewRouteFails_preservesOldRouteUntilRemoval() throws Exception {
+        final java.lang.reflect.Field routes = EventBus.class.getDeclaredField("routes");
+        routes.setAccessible(true);
+        final var failing = new java.util.concurrent.ConcurrentHashMap<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object computeIfAbsent(final Object key, final java.util.function.Function<? super Object, ?> mapping) {
+                if ("new".equals(key)) {
+                    throw new OutOfMemoryError("new route");
+                }
+                return super.computeIfAbsent(key, mapping);
+            }
+        };
+        routes.set(eventBus, failing);
+        final StringSubscriber subscriber = new StringSubscriber();
+        for (int i = 0; i < 5; i++) {
+            final String oldId = "old-" + i;
+            eventBus.register(subscriber, oldId);
+            assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber, "new"));
+            assertEquals(List.of(subscriber), eventBus.subscribers(oldId, String.class));
+            eventBus.post(oldId, oldId).post("new", "ignored").unregister(subscriber);
+            assertTrue(failing.isEmpty(), "The original route must be released too");
+        }
+        assertEquals(List.of("old-0", "old-1", "old-2", "old-3", "old-4"), subscriber.receivedEvents);
+    }
+
+    @Test
+    void register_whenSameRouteInsertionFailsAfterAdd_keepsPreviousFilterHistory() throws Exception {
+        final List<String> received = new ArrayList<>();
+        final Object subscriber = new Object() {
+            @Subscribe(deduplicate = true)
+            public void on(final String event) {
+                received.add(event);
+            }
+        };
+        eventBus.register(subscriber).post("first");
+        final Object route = route("");
+        final java.lang.reflect.Field handlers = route.getClass().getDeclaredField("handlers");
+        handlers.setAccessible(true);
+        final var failing = new java.util.LinkedHashSet<>() {
+            private static final long serialVersionUID = 1L;
+            boolean fail;
+
+            @Override
+            public boolean add(final Object value) {
+                final boolean added = super.add(value);
+                if (fail) {
+                    throw new OutOfMemoryError("after insertion");
+                }
+                return added;
+            }
+        };
+        failing.addAll((java.util.Set<?>) handlers.get(route));
+        handlers.set(route, failing);
+        failing.fail = true;
+        assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber));
+        eventBus.post("first").post("second");
+        assertEquals(List.of("first", "second"), received);
+        failing.fail = false;
+        eventBus.register(subscriber).post("second").unregister(subscriber);
+        assertEquals(List.of("first", "second", "second"), received);
+        assertTrue(failing.isEmpty());
+    }
+
+    @Test
+    void register_whenRetriedAfterRunningOutOfMemory_countsSubscriber() throws Exception {
+        final Object route = route("");
+        final java.lang.reflect.Field handlers = route.getClass().getDeclaredField("handlers");
+        handlers.setAccessible(true);
+        final Object original = handlers.get(route);
+        handlers.set(route, new java.util.LinkedHashSet<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean add(final Object handler) {
+                throw new OutOfMemoryError("simulated");
+            }
+        });
+        final StringSubscriber subscriber = new StringSubscriber();
+        assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber));
+        handlers.set(route, original);
+
+        eventBus.register(subscriber);
+
+        assertEquals(1, eventBus.countOfSubscribers());
+        assertEquals(List.of(subscriber), eventBus.allSubscribers());
+        eventBus.post("event");
+        assertEquals(List.of("event"), subscriber.receivedEvents);
     }
 }

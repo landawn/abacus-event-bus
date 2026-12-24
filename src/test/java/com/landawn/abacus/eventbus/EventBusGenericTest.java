@@ -502,6 +502,37 @@ public class EventBusGenericTest extends TestBase {
                 """));
     }
 
+    /** Proxies receive the annotated Method reflectively. An ordinary Subscriber uses the direct interface call. */
+    @Test
+    void register_whenAnnotatedProxyInterfaceIsInClosedPackage_requiresAccessOnlyForProxy(@TempDir Path directory) throws Exception {
+        assertEquals("direct,closed", runNamedModule(directory, "", """
+                package app.handlers;
+                import com.landawn.abacus.eventbus.*;
+                import java.lang.reflect.*;
+                public class Main {
+                    public interface Listener extends Subscriber<String> {
+                        @Override @Subscribe void on(String value);
+                    }
+                    public static void main(String[] args) {
+                        StringBuilder seen = new StringBuilder();
+                        Listener direct = new Listener() {
+                            public void on(String value) { seen.append(value); }
+                        };
+                        EventBus bus = EventBus.create().register(direct).post("direct");
+                        Object proxy = Proxy.newProxyInstance(Main.class.getClassLoader(), new Class<?>[] { Listener.class },
+                                (self, method, parameters) -> null);
+                        try {
+                            bus.register(proxy);
+                            throw new AssertionError("Proxy registration required an accessible annotated method");
+                        } catch (InaccessibleObjectException expected) {
+                            seen.append(",closed");
+                        }
+                        System.out.print("RESULT=" + seen);
+                    }
+                }
+                """));
+    }
+
     /** Compiles {@code app.handlers.Main} into a named module, runs it in a child JVM and returns what it printed after {@code RESULT=}. */
     private static String runNamedModule(Path directory, String packageDirective, String mainSource) throws Exception {
         // EventBus and abacus-common become separate automatic modules.

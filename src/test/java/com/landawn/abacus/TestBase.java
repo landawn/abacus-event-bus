@@ -108,7 +108,7 @@ public abstract class TestBase {
         final java.lang.reflect.Field field = owner.getClass().getDeclaredField(fieldName);
         field.setAccessible(true);
         final java.util.Map<Object, Object> current = (java.util.Map<Object, Object>) field.get(owner);
-        field.set(owner, new java.util.IdentityHashMap<Object, Object>(current) {
+        field.set(owner, new java.util.IdentityHashMap<>(current) {
             private static final long serialVersionUID = 1L;
 
             @Override

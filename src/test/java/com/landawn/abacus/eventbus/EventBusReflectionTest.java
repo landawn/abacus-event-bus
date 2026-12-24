@@ -13,6 +13,7 @@ import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import org.junit.jupiter.api.Tag;
@@ -1087,5 +1088,96 @@ public class EventBusReflectionTest extends TestBase {
             events.add(args[0]);
             return null;
         });
+    }
+
+    interface DirectNumberListener extends GenericListener<Number> {
+    }
+
+    interface TaggedNumberListener<X> extends DirectNumberListener {
+    }
+
+    interface DirectIntegerListener extends GenericListener<Integer> {
+    }
+
+    /** A proxy lists TaggedNumberListener without its type argument. That must not weaken Number to a mere raw bound. */
+    @Test
+    void register_whenProxyReachesNonGenericInterfaceThroughRawSibling_detectsConflictInEveryOrder() {
+        // DirectNumberListener is already inherited. Listing it explicitly must not change the outcome.
+        for (Class<?>[] contracts : List.of(new Class<?>[] { TaggedNumberListener.class, DirectIntegerListener.class },
+                new Class<?>[] { DirectIntegerListener.class, TaggedNumberListener.class })) {
+            EventBus bus = EventBus.create();
+            assertThrows(IllegalArgumentException.class, () -> bus.register(recordingProxy(new ArrayList<>(), contracts)), Arrays.toString(contracts));
+            assertEquals(0, bus.countOfSubscribers());
+        }
+        for (Class<?>[] contracts : permutations(DirectNumberListener.class, TaggedNumberListener.class, DirectIntegerListener.class)) {
+            EventBus bus = EventBus.create();
+            assertThrows(IllegalArgumentException.class, () -> bus.register(recordingProxy(new ArrayList<>(), contracts)), Arrays.toString(contracts));
+        }
+    }
+
+    /** A generic contract can precede its own specialization or an independent specialized sibling. */
+    @ParameterizedTest
+    @ValueSource(classes = { MultiHopStringSub.class, StringSubscriber.class, TaggedCompositeSubscriber.class })
+    void register_whenProxyCombinesTypedAndUnboundContracts_usesOnlyTextCallback(Class<?> specialization) {
+        for (Class<?>[] contracts : permutations(TypedSubscriberMid.class, specialization, TextCallback.class)) {
+            List<Object> events = new ArrayList<>();
+            Object proxy = recordingProxy(events, contracts);
+            EventBus bus = EventBus.create().register(proxy);
+            assertFalse(bus.hasSubscribers(String.class), Arrays.toString(contracts));
+            bus.post("ignored").post("text", "first").register(proxy, "all").post("all", "second");
+            assertEquals(List.of("first", "second"), events, Arrays.toString(contracts));
+        }
+    }
+
+    public interface TaggedCompositeSubscriber<X> extends Subscriber<String>, TextCallback {
+    }
+
+    public interface BatchCallback {
+        @Subscribe(eventId = "text")
+        void on(List<String> events);
+    }
+
+    public interface TaggedBatchSubscriber<X> extends BatchCallback, Subscriber<List<String>> {
+    }
+
+    public interface VariableBatchSubscriber<X> extends Subscriber<List<X>> {
+    }
+
+    @Test
+    void register_whenProxyCombinesFixedAndVariableListElements_deliversOnceInEveryOrder() {
+        for (Class<?>[] contracts : permutations(VariableBatchSubscriber.class, TaggedBatchSubscriber.class, BatchCallback.class)) {
+            List<Object> events = new ArrayList<>();
+            Object proxy = recordingProxy(events, contracts);
+            EventBus bus = EventBus.create().register(proxy);
+            assertFalse(bus.hasSubscribers(List.class), Arrays.toString(contracts));
+            bus.post("text", List.of("first")).register(proxy, "all").post("all", List.of("second"));
+            assertEquals(List.of(List.of("first"), List.of("second")), events, Arrays.toString(contracts));
+        }
+    }
+
+    /** Generated classes list a generic interface without its type arguments, which is not the same as using it raw. */
+    @Test
+    void register_whenAdapterTargetsGenericCompositeInterface_deliversOnceLikeAClass() {
+        List<Object> events = new ArrayList<>();
+        TaggedCompositeSubscriber<Integer> textLambda = events::add;
+        TaggedCompositeSubscriber<Integer> textClass = new TaggedCompositeSubscriber<>() {
+            @Override
+            public void on(String event) {
+                events.add(event);
+            }
+        };
+        for (Object listener : List.of(textLambda, textClass, recordingProxy(events, TaggedCompositeSubscriber.class))) {
+            events.clear();
+            EventBus bus = EventBus.create().register(listener).post("ignored").post("text", 42).post("text", "accepted");
+            assertEquals(List.of("accepted"), events);
+            assertFalse(bus.hasSubscribers(String.class));
+        }
+
+        TaggedBatchSubscriber<Integer> batchLambda = events::add;
+        for (Object listener : List.of(batchLambda, recordingProxy(events, TaggedBatchSubscriber.class))) {
+            events.clear();
+            EventBus.create().register(listener).post(List.of("ignored")).post("text", List.of("accepted"));
+            assertEquals(List.of(List.of("accepted")), events);
+        }
     }
 }
