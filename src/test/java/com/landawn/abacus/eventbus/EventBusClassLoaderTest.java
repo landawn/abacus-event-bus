@@ -5,20 +5,31 @@ import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.io.ByteArrayInputStream;
+import java.io.InputStream;
 import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.TestBase;
 
@@ -295,6 +306,102 @@ public class EventBusClassLoaderTest extends TestBase {
         assertTrue(bus.subscribers(Long.class).isEmpty());
     }
 
+    /** javac cannot emit an unboxing bridge. Add an unrelated overload to each compiler's bridge fixture. */
+    private static Object overloadedSubscriber(String fixture, String descriptor, boolean exposeBytecode) throws Exception {
+        ClassReader reader = new ClassReader(Base64.getMimeDecoder().decode(fixture));
+        ClassWriter writer = new ClassWriter(reader, 0);
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public void visitEnd() {
+                MethodVisitor overload = visitMethod(Opcodes.ACC_PUBLIC, "on", descriptor, null, null);
+                overload.visitCode();
+                overload.visitInsn(Opcodes.RETURN);
+                overload.visitMaxs(0, 3);
+                overload.visitEnd();
+                super.visitEnd();
+            }
+        }, 0);
+        byte[] bytes = writer.toByteArray();
+        String name = reader.getClassName();
+        Class<?> type = new ClassLoader(EventBusClassLoaderTest.class.getClassLoader()) {
+            @Override
+            public InputStream getResourceAsStream(String resource) {
+                if (resource.equals(name + ".class")) {
+                    return exposeBytecode ? new ByteArrayInputStream(bytes) : null;
+                }
+                return super.getResourceAsStream(resource);
+            }
+
+            Class<?> define() {
+                return defineClass(name, bytes, 0, bytes.length);
+            }
+        }.define();
+        return type.getConstructor().newInstance();
+    }
+
+    @ParameterizedTest
+    @ValueSource(strings = { "(Ljava/lang/Integer;)V", "(J)V" })
+    void register_whenUnboxingBridgeHasOverloads_deliversOnceToActualTarget(String descriptor) throws Exception {
+        for (String fixture : List.of(UNBOXING_SUBSCRIBER, SCALA_UNBOXING_SUBSCRIBER)) {
+            Object listener = overloadedSubscriber(fixture, descriptor, true);
+            EventBus bus = EventBus.create().register(listener);
+            bus.post(7).post(7L).post("ignored");
+            assertEquals(1, listener.getClass().getField("calls").getInt(listener));
+            assertEquals(List.of(listener), bus.subscribers(Integer.class));
+            assertTrue(bus.subscribers(Long.class).isEmpty());
+            assertTrue(bus.subscribers(String.class).isEmpty());
+        }
+    }
+
+    @Test
+    void register_whenAmbiguousBridgeCannotBeRead_failsBeforeRegisteringEitherOverload() throws Exception {
+        Object listener = overloadedSubscriber(UNBOXING_SUBSCRIBER, "(Ljava/lang/Integer;)V", false);
+        EventBus bus = EventBus.create();
+        assertThrows(IllegalArgumentException.class, () -> bus.register(listener, "id"));
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @Test
+    void register_whenJavaBridgeCallsBoxedOverload_preservesWrapperHandler() {
+        PrimitiveOverload listener = new PrimitiveOverload();
+        EventBus.create().register(listener).post(7);
+        assertEquals(List.of(7), listener.received);
+    }
+
+    public static class BoxedBase {
+        public final List<Object> received = new ArrayList<>();
+
+        @Subscribe(eventId = "boxed")
+        public void on(Integer event) {
+            received.add(event);
+        }
+    }
+
+    public static class InheritedBoxed extends BoxedBase implements Subscriber<Integer> {
+        @Subscribe(eventId = "primitive")
+        public void on(int event) {
+            received.add(-event);
+        }
+    }
+
+    public static class InheritedGeneric extends AnnotatedNumericBase<Integer> implements Subscriber<Integer> {
+        @Subscribe(eventId = "primitive")
+        public void on(int event) {
+            received.add(-event);
+        }
+    }
+
+    /** javac can generate a bridge to a superclass method, including one whose descriptor still says Number. */
+    @Test
+    void register_whenJavaBridgeCallsInheritedOverload_keepsBothHandlersIndependent() {
+        InheritedBoxed boxed = new InheritedBoxed();
+        InheritedGeneric generic = new InheritedGeneric();
+        EventBus bus = EventBus.create().register(boxed).register(generic);
+        bus.post(1).post("boxed", 2).post("primitive", 3);
+        assertEquals(List.of(2, -3), boxed.received);
+        assertEquals(List.of(1, -3), generic.received);
+    }
+
     private static WeakReference<ClassLoader> registerDisposableSubscriber(EventBus bus) throws Exception {
         ClassLoader loader = fixtureLoader(null, DisposableSubscriber.class);
         Object subscriber = loader.loadClass(DisposableSubscriber.class.getName()).getConstructor().newInstance();
@@ -418,5 +525,186 @@ public class EventBusClassLoaderTest extends TestBase {
         EventBus bus = EventBus.create();
         assertThrows(TypeNotPresentException.class, () -> bus.register(listener, "id"));
         assertEquals(0, bus.countOfSubscribers());
+    }
+
+    /** Fixtures for a type variable with an unloadable bound. Every one of them can still tell that it takes a Number. */
+    public static class NumericFixture {
+        public final List<Object> received = new ArrayList<>();
+    }
+
+    public interface NumericSubscriber<N extends Number> extends Subscriber<N> {
+        @Override
+        default void on(N event) {
+            ((NumericFixture) this).received.add(event);
+        }
+    }
+
+    public static class InheritedDefault<T extends Number & OptionalInterface> extends NumericFixture implements NumericSubscriber<T> {
+    }
+
+    public static class InheritedDefaultWithOverload<T extends Number & OptionalInterface> extends NumericFixture implements NumericSubscriber<T> {
+        public void on(String unrelated) {
+            throw new AssertionError("An unannotated overload must be ignored");
+        }
+    }
+
+    public static class OwnMethodWithOverload<T extends Number & OptionalInterface> extends NumericFixture implements Subscriber<T> {
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+
+        public void on(String unrelated) {
+            throw new AssertionError("An unannotated overload must be ignored");
+        }
+    }
+
+    public static class AnnotatedMethodWithOverload<T extends Number & OptionalInterface> extends NumericFixture implements Subscriber<T> {
+        @Override
+        @Subscribe
+        public void on(T event) {
+            received.add(event);
+        }
+
+        public void on(String unrelated) {
+            throw new AssertionError("An unannotated overload must be ignored");
+        }
+    }
+
+    public static class AnnotatedNumericBase<N extends Number> extends NumericFixture {
+        @Subscribe
+        public void on(N event) {
+            received.add(event);
+        }
+    }
+
+    public static class InheritedAnnotated<T extends Number & OptionalInterface> extends AnnotatedNumericBase<T> {
+    }
+
+    public static class InheritedAnnotatedWithOverload<T extends Number & OptionalInterface> extends AnnotatedNumericBase<T> {
+        public void on(String unrelated) {
+            throw new AssertionError("An unannotated overload must be ignored");
+        }
+    }
+
+    public static class DecimalSubscriber<T extends BigDecimal & OptionalInterface> extends NumericFixture implements NumericSubscriber<T> {
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+    }
+
+    public abstract static class ThrottledBase<N extends Number> extends NumericFixture {
+        @Subscribe(intervalMillis = 60_000)
+        public abstract void on(N event);
+    }
+
+    public static class DecimalHandler<T extends BigDecimal & OptionalInterface> extends ThrottledBase<T> {
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+    }
+
+    /** Routing an Integer to the bridge would fail its cast and consume the throttle interval before the valid event. */
+    @ParameterizedTest
+    @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
+    void register_whenOverrideIsNarrowerThanRecoverableBound_filtersBeforeDelivery(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusClassLoaderTest.class, OptionalInterface.class, NumericFixture.class, NumericSubscriber.class,
+                ThrottledBase.class, DecimalSubscriber.class, DecimalHandler.class);
+        for (Class<?> fixture : List.of(DecimalHandler.class, DecimalSubscriber.class)) {
+            Object listener = loader.loadClass(fixture.getName()).getConstructor().newInstance();
+            EventBus bus = EventBus.create().register(listener);
+            bus.post(42).post(BigDecimal.ONE);
+            assertEquals(List.of(BigDecimal.ONE), listener.getClass().getField("received").get(listener), fixture.getName());
+            assertTrue(bus.subscribers(Integer.class).isEmpty(), fixture.getName());
+            assertEquals(List.of(listener), bus.subscribers(BigDecimal.class));
+        }
+    }
+
+    public static class NumericFirst<T extends Number & OptionalInterface, U extends CharSequence & OptionalInterface> extends NumericFixture
+            implements Subscriber<T> {
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+
+        @Subscribe(eventId = "text")
+        public void on(U event) {
+            received.add(event);
+        }
+    }
+
+    public static class TextFirst<T extends Number & OptionalInterface, U extends CharSequence & OptionalInterface> extends NumericFixture
+            implements Subscriber<T> {
+        @Subscribe(eventId = "text")
+        public void on(U event) {
+            received.add(event);
+        }
+
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+    }
+
+    /** Reflection can enumerate these overloads in either order. Only T implements Subscriber<T>. */
+    @ParameterizedTest
+    @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
+    void register_whenBothOverloadsHaveMissingBounds_keepsTheirChannelsSeparate(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusClassLoaderTest.class, OptionalInterface.class, NumericFixture.class, NumericFirst.class,
+                TextFirst.class);
+        for (Class<?> fixture : List.of(NumericFirst.class, TextFirst.class)) {
+            Object listener = loader.loadClass(fixture.getName()).getConstructor().newInstance();
+            EventBus bus = EventBus.create().register(listener);
+            assertEquals(List.of(listener), bus.subscribers(Integer.class), fixture.getName());
+            assertTrue(bus.subscribers(String.class).isEmpty());
+            bus.post("ignored").post(7).post("text", "accepted").post("text", 8);
+            assertEquals(List.of(7, "accepted"), listener.getClass().getField("received").get(listener));
+        }
+    }
+
+    public static class DependentBase<A extends B, B extends C, C extends Number> extends NumericFixture {
+        @Subscribe
+        public void on(A event) {
+            received.add(event);
+        }
+    }
+
+    public static class InheritedDependent<T extends Number & OptionalInterface> extends DependentBase<T, T, T> {
+    }
+
+    public static class UnannotatedOverloads<T extends Number & OptionalInterface, U extends CharSequence & OptionalInterface> extends NumericFixture
+            implements Subscriber<T> {
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+
+        public void on(U unrelated) {
+            throw new AssertionError("An unrelated type variable must not claim the subscriber contract");
+        }
+    }
+
+    @ParameterizedTest(name = "{0}, missing {1}")
+    @MethodSource("numericFixtures")
+    void register_whenBoundIsMissingButNumberIsKnown_deliversOnlyNumbers(Class<?> fixture, Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusClassLoaderTest.class, OptionalInterface.class, NumericFixture.class, NumericSubscriber.class,
+                AnnotatedNumericBase.class, DependentBase.class, fixture);
+        Object listener = loader.loadClass(fixture.getName()).getConstructor().newInstance();
+
+        EventBus bus = EventBus.create().register(listener);
+
+        assertTrue(bus.subscribers(String.class).isEmpty());
+        assertEquals(List.of(listener), bus.subscribers(Integer.class));
+        bus.post("ignored").post(7);
+        assertEquals(List.of(7), listener.getClass().getField("received").get(listener));
+    }
+
+    private static Stream<Arguments> numericFixtures() {
+        return Stream
+                .of(InheritedDefault.class, InheritedDefaultWithOverload.class, OwnMethodWithOverload.class, AnnotatedMethodWithOverload.class,
+                        InheritedAnnotated.class, InheritedAnnotatedWithOverload.class, InheritedDependent.class, UnannotatedOverloads.class)
+                .flatMap(fixture -> Stream.of(Arguments.of(fixture, MissingRoot.class), Arguments.of(fixture, OptionalInterface.class)));
     }
 }

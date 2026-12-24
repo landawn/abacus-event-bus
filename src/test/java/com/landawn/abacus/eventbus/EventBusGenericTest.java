@@ -30,6 +30,7 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.objectweb.asm.ClassReader;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ClassUtil;
@@ -460,7 +461,7 @@ public class EventBusGenericTest extends TestBase {
 
     @Test
     void register_whenNamedModuleOnlyExportsPackage_invokesHiddenHandlersThroughPublicSupertypes(@TempDir Path directory) throws Exception {
-        assertEquals("[class, interface, overload, final]", runNamedModule(directory, "exports app.handlers;", """
+        assertEquals("[class, interface, overload, final, boxed]", runNamedModule(directory, "exports app.handlers;", """
                 package app.handlers;
                 import com.landawn.abacus.eventbus.*;
                 public class Main {
@@ -484,11 +485,17 @@ public class EventBusGenericTest extends TestBase {
                     static class HiddenFinal { public final void on(String event) { SEEN.add(event); } }
                     // No visibility bridge is generated for a final method. The only public entry is the bridge on(Object).
                     public static class PublicBridge extends HiddenFinal implements HiddenContract<String> { }
+                    // Reading this bridge's .class resource must work without opening the package.
+                    static class HiddenBoxed implements Subscriber<Integer> {
+                        @Override @Subscribe public void on(Integer event) { SEEN.add("boxed"); }
+                        public void on(int unrelated) { throw new AssertionError("wrong overload"); }
+                    }
                     public static void main(String[] args) {
                         EventBus.create().register(new HiddenSubclass()).post("class");
                         EventBus.create().register(new HiddenImplementation()).post("interface");
                         EventBus.create().register(new HiddenOverload()).post("overload");
                         EventBus.create().register(new PublicBridge()).post("final");
+                        EventBus.create().register(new HiddenBoxed()).post(7);
                         System.out.print("RESULT=" + SEEN);
                     }
                 }
@@ -514,6 +521,7 @@ public class EventBusGenericTest extends TestBase {
             }
         }
         Files.copy(Path.of(ClassUtil.class.getProtectionDomain().getCodeSource().getLocation().toURI()), modules.resolve("abacus-common.jar"));
+        Files.copy(Path.of(ClassReader.class.getProtectionDomain().getCodeSource().getLocation().toURI()), modules.resolve("asm.jar"));
 
         final Path source = Files.createDirectories(directory.resolve("src/app/handlers"));
         Files.writeString(directory.resolve("src/module-info.java"), "module app { requires abacus.event.bus; " + packageDirective + " }");
@@ -537,7 +545,7 @@ public class EventBusGenericTest extends TestBase {
         command.add("-Xmx128m");
         // ALL-SYSTEM: abacus-common, as an automatic module, needs modules such as java.sql resolved.
         command.add("--add-modules");
-        command.add("ALL-SYSTEM");
+        command.add("ALL-SYSTEM,org.objectweb.asm");
         command.add("--module-path");
         command.add(modules + File.pathSeparator + classes);
         command.add("-m");

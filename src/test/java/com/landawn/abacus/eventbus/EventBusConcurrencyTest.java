@@ -139,7 +139,7 @@ public class EventBusConcurrencyTest extends TestBase {
     }
 
     private static Object registryLock(EventBus bus) throws ReflectiveOperationException {
-        var field = EventBus.class.getDeclaredField("routes");
+        var field = EventBus.class.getDeclaredField("registryLock");
         field.setAccessible(true);
         return field.get(bus);
     }
@@ -614,6 +614,7 @@ public class EventBusConcurrencyTest extends TestBase {
             try {
                 for (int round = 0; round < rounds; round++) {
                     while (observedRounds.get() < round) {
+                        assertFalse(Thread.currentThread().isInterrupted(), "The observer never saw the previous registration");
                         Thread.yield();
                     }
                     buses[round].register(subscriber);
@@ -630,6 +631,8 @@ public class EventBusConcurrencyTest extends TestBase {
                         if (registrationEnded.get() && bus.countOfSubscribers() == 0) {
                             return; // The registering worker reports its own failure.
                         }
+                        // runConcurrently interrupts its workers on timeout. Do not keep spinning in the test JVM.
+                        assertFalse(Thread.currentThread().isInterrupted(), "The registration was never published");
                         Thread.onSpinWait();
                     }
                     assertTrue(bus.hasAnySubscribers(String.class), "countOfSubscribers() == 1 must never precede hasAnySubscribers()");

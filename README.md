@@ -29,6 +29,8 @@ A lightweight, thread-safe Java event bus for communication between loosely coup
 
 `abacus-common` has Maven's `provided` scope in this project. Applications must supply it at runtime. The examples use the versions in this checkout's `pom.xml`.
 
+Maven and Gradle bring in `org.ow2.asm:asm` transitively for resolving overloaded primitive callbacks. When using the Java module path, resolve ASM with `requires org.objectweb.asm;` in your application module or `--add-modules org.objectweb.asm` at launch.
+
 ### Maven
 
 ```xml
@@ -147,7 +149,9 @@ bus.unregister(listener);
 
 Subscriber methods must be public, non-static, and accept exactly one parameter. Use `void` methods; return values are not used. Primitive parameters are matched through their boxed types, so an `int` handler can receive an `Integer` event.
 
-In Kotlin and Scala, do not overload a contract callback that takes a primitive, such as `on(event: Int)` in a `Subscriber<Int>`, with another primitive or boxed `on` method. The compiled class does not show which one implements the contract, so the bus can deliver an event twice or require an event ID.
+When a Kotlin or Scala callback such as `on(event: Int)` in a `Subscriber<Int>` competes with another primitive or boxed overload, the bus reads the compiler-generated bridge to identify which method implements the contract. If a custom class loader hides the required `.class` resource or the bridge has no unique target, registration throws `IllegalArgumentException`. An independently annotated overload remains a separate handler.
+
+If an optional dependency is missing from a generic bound, the bus uses the bounds it can recover and the implementing method's parameter type. For example, an override taking `BigDecimal` still excludes other numbers even if its annotated superclass accepts `Number`. If the event type cannot be recovered, registration throws `TypeNotPresentException`.
 
 Registration ignores static and private interface methods. It rejects annotated static or non-public class methods, annotated public instance methods with the wrong number of parameters, unsupported thread modes, and subscribers with no usable handlers.
 

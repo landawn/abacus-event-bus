@@ -27,9 +27,9 @@ import com.landawn.abacus.util.ThreadMode;
  * event type. The bus ignores the return value and logs handler failures, including {@link Error}.
  * If a handler throws {@link InterruptedException}, the bus also restores the thread's interrupt status.
  *
- * <p>In Kotlin and Scala, do not overload a contract callback that takes a primitive, such as
- * {@code on(event: Int)} in a {@code Subscriber<Int>}, with another primitive or boxed {@code on} method.
- * The compiled class does not show which one implements the contract, so an event can be delivered twice.</p>
+ * <p>When a primitive callback such as Kotlin's {@code on(event: Int)} has competing overloads,
+ * the bus reads the compiler-generated bridge in the declaring class's {@code .class} resource.
+ * If it cannot identify a unique target, registration throws {@link IllegalArgumentException}.</p>
  *
  * <pre>{@code
  * class StatusListener {

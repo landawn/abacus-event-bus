@@ -560,14 +560,23 @@ public class EventBusExecutorContractTest extends TestBase {
             array.setAccessible(true);
             ExecutorService survivor = Executors.newFixedThreadPool(1);
             EventBus.create("survivor", survivor);
+            Object before;
             synchronized (hooked) {
+                hooked.add(new WeakReference<>(null));
+                before = array.get(hooked);
+            }
+            ExecutorService next = Executors.newFixedThreadPool(1);
+            EventBus.create("next", next);
+            synchronized (hooked) {
+                if (array.get(hooked) != before || hooked.size() != 2) {
+                    throw new AssertionError("Replacing one cleared executor should reuse the existing backing array");
+                }
                 for (int i = 0; i < 1_000; i++) {
                     hooked.add(new WeakReference<>(null)); // As left behind by a collected executor.
                 }
             }
 
-            ExecutorService next = Executors.newFixedThreadPool(1);
-            EventBus.create("next", next);
+            EventBus.create("duplicate", next); // Even a duplicate must compact the registry after a burst.
 
             int capacity;
             synchronized (hooked) {

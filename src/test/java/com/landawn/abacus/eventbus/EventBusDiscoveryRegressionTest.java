@@ -1443,4 +1443,27 @@ public class EventBusDiscoveryRegressionTest extends TestBase {
             assertEquals(List.of(match), events);
         }
     }
+
+    interface RunnableContract extends Subscriber<Runnable> {
+    }
+
+    interface AnnotatedIntegerContract extends Subscriber<Integer> {
+        @Override
+        @Subscribe(eventId = "integers")
+        void on(Integer event);
+    }
+
+    /** The annotated method implements the contract of only one interface. That must not hide the conflict with the other. */
+    @Test
+    void register_whenProxyAnnotatesOnlyOneOfTwoConflictingContracts_rejectsEitherOrder() {
+        final Class<?>[][] orders = { { RunnableContract.class, AnnotatedIntegerContract.class }, { AnnotatedIntegerContract.class, RunnableContract.class } };
+        for (final Class<?>[] order : orders) {
+            final Object proxy = java.lang.reflect.Proxy.newProxyInstance(getClass().getClassLoader(), order,
+                    (self, method, args) -> "hashCode".equals(method.getName()) ? (Object) System.identityHashCode(self) : null);
+            final EventBus bus = EventBus.create();
+            final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+            assertTrue(error.getMessage().contains("Conflicting generic bindings"), error.getMessage());
+            assertEquals(0, bus.countOfSubscribers());
+        }
+    }
 }

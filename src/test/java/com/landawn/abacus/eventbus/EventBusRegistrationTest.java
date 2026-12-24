@@ -547,12 +547,69 @@ public class EventBusRegistrationTest extends TestBase {
         return burst;
     }
 
-    private Object routeHandlers(final String eventId) throws Exception {
+    private Object route(final String eventId) throws Exception {
         final java.lang.reflect.Method routeFor = EventBus.class.getDeclaredMethod("routeFor", String.class);
         routeFor.setAccessible(true);
-        final Object route = routeFor.invoke(eventBus, eventId.isEmpty() ? null : eventId);
+        return routeFor.invoke(eventBus, eventId.isEmpty() ? null : eventId);
+    }
+
+    private Object routeHandlers(final String eventId) throws Exception {
+        final Object route = route(eventId);
         final java.lang.reflect.Field handlers = route.getClass().getDeclaredField("handlers");
         handlers.setAccessible(true);
         return handlers.get(route);
+    }
+
+    @ParameterizedTest(name = "survivors={0}")
+    @ValueSource(ints = { 0, 1 })
+    void unregister_whenBurstOfEventIdsEnds_releasesPeakRouteMap(final int survivors) throws Exception {
+        final java.lang.reflect.Field routes = EventBus.class.getDeclaredField("routes");
+        routes.setAccessible(true);
+        final List<StringSubscriber> burst = new ArrayList<>();
+        for (int i = 0; i < 1_000; i++) {
+            burst.add(new StringSubscriber());
+            eventBus.register(burst.get(i), "id" + i);
+        }
+        final Object peakTable = routes.get(eventBus);
+
+        burst.subList(survivors, burst.size()).forEach(eventBus::unregister);
+
+        assertNotSame(peakTable, routes.get(eventBus), "ConcurrentHashMap never shrinks, so the peak-sized map must be replaced");
+        assertEquals(burst.subList(0, survivors), eventBus.subscribers("id0", String.class));
+        assertFalse(eventBus.hasSubscribers("id999", String.class));
+        eventBus.register(burst.get(999), "id999");
+        assertEquals(List.of(burst.get(999)), eventBus.subscribers("id999", String.class));
+    }
+
+    @ParameterizedTest(name = "eventId={0}")
+    @ValueSource(strings = { "", "id" })
+    void unregister_whenRouteCompactionRunsOutOfMemory_leavesQueriesConsistent(final String eventId) throws Exception {
+        final List<StringSubscriber> subscribers = new ArrayList<>();
+        for (int i = 0; i < 64; i++) {
+            subscribers.add(new StringSubscriber());
+            eventBus.register(subscribers.get(i), eventId);
+        }
+        for (int i = 63; i > 8; i--) {
+            eventBus.unregister(subscribers.get(i));
+        }
+        // Cache the snapshots that the next removal must invalidate.
+        assertEquals(9, eventBus.subscribers(eventId, String.class).size());
+        final Object route = route(eventId);
+        final java.lang.reflect.Field handlers = route.getClass().getDeclaredField("handlers");
+        handlers.setAccessible(true);
+        handlers.set(route, new java.util.LinkedHashSet<Object>((java.util.Set<?>) handlers.get(route)) {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public java.util.Iterator<Object> iterator() {
+                throw new OutOfMemoryError("simulated");
+            }
+        });
+
+        // Going from nine handlers to eight reaches the compaction threshold.
+        assertThrows(OutOfMemoryError.class, () -> eventBus.unregister(subscribers.get(8)));
+
+        assertEquals(8, eventBus.countOfSubscribers());
+        assertEquals(subscribers.subList(0, 8), eventBus.subscribers(eventId, String.class));
     }
 }
