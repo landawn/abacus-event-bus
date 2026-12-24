@@ -24,12 +24,9 @@ import com.landawn.abacus.util.ThreadMode;
 
 /**
  * Marks a public instance method as an {@link EventBus} handler. Its single parameter declares the
- * event type. The bus ignores the return value and logs handler failures, including {@link Error}.
- * If a handler throws {@link InterruptedException}, the bus also restores the thread's interrupt status.
- *
- * <p>When a primitive callback such as Kotlin's {@code on(event: Int)} has competing overloads,
- * the bus reads the compiler-generated bridge in the declaring class's {@code .class} resource.
- * If it cannot identify a unique target, registration throws {@link IllegalArgumentException}.</p>
+ * event type. By default the method receives matching events without an ID on the posting thread.
+ * The bus ignores the return value and logs handler failures, including {@link Error}. If a handler
+ * throws {@link InterruptedException}, the bus also restores the thread's interrupt status.
  *
  * <pre>{@code
  * class StatusListener {
@@ -54,16 +51,21 @@ import com.landawn.abacus.util.ThreadMode;
  * A {@link Subscriber} implementation can annotate its {@link Subscriber#on(Object) on}
  * method to configure the same options.</p>
  *
+ * <p>When a primitive callback such as Kotlin's {@code on(event: Int)} has competing overloads,
+ * the bus reads the compiler-generated bridge in the declaring class's {@code .class} resource.
+ * If it cannot identify a unique target, registration throws {@link IllegalArgumentException}.</p>
+ *
  * <p>Registration throws {@link IllegalArgumentException} for annotated static or non-public class
  * methods, for annotated public instance methods with zero or multiple parameters, and for
  * unsupported {@link #threadMode()} values. It ignores static and private interface methods. Reflection
  * can throw {@link NoClassDefFoundError} if an erased parameter or return type cannot be loaded, even
  * for an unannotated private method. A missing generic argument such as the element type of a
- * {@code List} can still allow routing by the raw class. Each
- * matching method on the same subscriber receives a separate delivery, even if their event types
- * overlap.</p>
+ * {@code List} can still allow routing by the raw class. If a missing generic argument or bound
+ * prevents the bus from determining the handler's event type, registration throws
+ * {@link TypeNotPresentException}.</p>
  *
- * <p>Each registered handler has its own {@link #intervalMillis() interval} and
+ * <p>Each matching method on the same subscriber receives a separate delivery, even when their event
+ * types overlap. Each method has its own {@link #intervalMillis() interval} and
  * {@link #deduplicate() duplicate} history. The bus checks these filters on the posting thread
  * (the registering thread for sticky replay) before invoking the handler or submitting work to the
  * executor. Suppressed events leave the history unchanged. Registering the same instance again
@@ -102,7 +104,9 @@ public @interface Subscribe {
      * Requires the event's runtime class to equal the resolved parameter type. By default the handler
      * also accepts subtypes. Primitive value parameters match their wrappers, and parameterized types
      * match their raw class. For example, a strict {@code int} handler accepts {@link Integer} events,
-     * while a strict {@link Number} handler can never match because {@code Number} is abstract.
+     * while a strict {@link Number} handler can never receive a post because {@code Number} is abstract.
+     * A query such as {@code bus.hasSubscribers(Number.class)} can still find that handler because
+     * it checks the supplied class directly.
      *
      * @return {@code true} for exact class matching
      */
@@ -111,7 +115,8 @@ public @interface Subscribe {
     /**
      * Requests replay of retained events matching this handler's type and effective event ID when
      * the subscriber registers. Replay order is unspecified. Each replay uses the usual thread mode,
-     * throttling and deduplication settings.
+     * throttling and deduplication settings. An accepted replay can therefore suppress the next live
+     * event. A live post can also reach the new handler before replay finishes.
      *
      * <p>{@link EventBus#postSticky(String, Object) postSticky} considers all matching handlers for
      * live delivery, including those with {@code sticky = false}. Each channel retains events by
@@ -139,6 +144,8 @@ public @interface Subscribe {
      * Sets the minimum elapsed time between accepted attempts for this handler. The bus drops events
      * arriving within the interval without checking for duplicates or extending the interval. Timing
      * starts when the bus accepts the event, regardless of when the callback starts or finishes.
+     * An event arriving exactly at the interval boundary is eligible for delivery. With
+     * {@link #deduplicate()} enabled, it must also differ from the last accepted event.
      *
      * @return the interval in milliseconds, with zero or a negative value disabling throttling
      */

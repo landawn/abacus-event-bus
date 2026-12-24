@@ -17,6 +17,14 @@
 * Failed route installation releases partially registered handlers and preserves the previous registration and its filter history
 * An `Error` thrown while shutting down one executor no longer prevents the JVM shutdown hook from shutting down the others
 * Runtime exceptions from debug logging and level checks no longer prevent registration, removal or delivery
+* An annotated abstract handler whose bridge Eclipse omits now invokes the specialized overload. Annotated and unannotated subscribers can reach that overload through an exported public type without opening the package
+* Fixed a registration failure when an Eclipse bridge names a subinterface that inherits a default callback
+* If a wildcard argument of an enclosing class hides an unloadable bound, registration uses the handler's parameter or fails instead of accepting every event
+* Bounds captured through nested local classes or other type variables are checked too. A missing type that the enclosing declaration merely shares with the handler, as in `List<Missing>`, no longer prevents registration
+* After `unregister` or `removeAllStickyEvents`, a thread that sees one route or channel disappear no longer sees stale counts, subscribers or sticky events from the others
+* An `InvocationTargetException` thrown by a `Subscriber` is logged as thrown. An exception whose `getCause()` fails no longer stops delivery to the remaining handlers
+* Registering a nested class without handlers reports the invalid subscriber even if its enclosing class is missing
+* Selecting a thread group for the default workers and shutdown hooks no longer calls methods of application-defined thread groups
 * Simplified generic type resolution and delivery filtering
 
 ## 1.1.1

@@ -36,18 +36,27 @@ final class BridgeTarget extends ClassVisitor {
     private String targetDescriptor;
     private boolean ambiguous;
 
-    private BridgeTarget(final Method bridge, final List<Method> implementations) {
+    private BridgeTarget(final Method bridge, final Set<Class<?>> hierarchy) {
         super(Opcodes.ASM9);
         this.bridge = bridge;
         owner = Type.getInternalName(bridge.getDeclaringClass());
-        targetOwners.add(owner);
-        for (final Method implementation : implementations) {
-            targetOwners.add(Type.getInternalName(implementation.getDeclaringClass()));
+        // A forwarding call can name a subinterface or intermediate class that inherits the target.
+        for (final Class<?> type : hierarchy) {
+            targetOwners.add(Type.getInternalName(type));
         }
     }
 
-    static Method resolve(final Method bridge, final List<Method> implementations) {
-        final BridgeTarget visitor = new BridgeTarget(bridge, implementations);
+    /**
+     * Matches the bridge's forwarding descriptor against the candidate overloads.
+     *
+     * @param bridge the compiler-generated method to inspect
+     * @param implementations the overloads that could receive the forwarded argument
+     * @param hierarchy the bridge's declaring type and its supertypes
+     * @return the overload called by the bridge
+     * @throws IllegalArgumentException if the class resource is unavailable or the target cannot be identified
+     */
+    static Method resolve(final Method bridge, final List<Method> implementations, final Set<Class<?>> hierarchy) {
+        final BridgeTarget visitor = new BridgeTarget(bridge, hierarchy);
         final String failure = "Cannot identify the overload invoked by " + bridge;
         try (InputStream stream = bridge.getDeclaringClass().getResourceAsStream("/" + visitor.owner + ".class")) {
             if (stream != null) {
@@ -80,9 +89,8 @@ final class BridgeTarget extends ClassVisitor {
         return new MethodVisitor(Opcodes.ASM9) {
             @Override
             public void visitMethodInsn(final int opcode, final String targetOwner, final String targetName, final String target, final boolean isInterface) {
-                // javac calls an inherited implementation with invokespecial. The Eclipse compiler can instead use
-                // invokevirtual or invokeinterface on the type that declares it. Ignore static unboxing helpers.
-                if (name.equals(targetName) && (opcode == Opcodes.INVOKESPECIAL || (opcode != Opcodes.INVOKESTATIC && targetOwners.contains(targetOwner)))) {
+                // Accept invokespecial, invokevirtual and invokeinterface within the hierarchy. Ignore static unboxing helpers.
+                if (opcode != Opcodes.INVOKESTATIC && name.equals(targetName) && targetOwners.contains(targetOwner)) {
                     ambiguous |= targetDescriptor != null && !targetDescriptor.equals(target);
                     targetDescriptor = target;
                 }

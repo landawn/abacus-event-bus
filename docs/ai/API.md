@@ -1,10 +1,10 @@
 # abacus-event-bus API Index (v1.1.2)
-- Build: ec453a9b99374d2794cfe7697f9b939286ada98c
+- Build: 1667cdddcb120967d9cc871cc902979b7a685099
 - Java: 21
-- Generated: 2026-12-23
+- Generated: 2026-12-24
 
 ## Packages
-- com.landawn.abacus.eventbus — Publishes Java objects to matching handlers on a thread-safe EventBus.
+- com.landawn.abacus.eventbus — Provides a thread-safe EventBus for publishing Java objects to matching handlers.
 
 ## com.landawn.abacus.eventbus
 ### Class EventBus (com.landawn.abacus.eventbus.EventBus)
@@ -19,15 +19,16 @@ Routes events to Subscriber instances and public instance methods annotated with
 #### Public Static Methods
 ##### getDefault(...) -> EventBus
 - **Signature:** `@SuppressFBWarnings("MS_EXPOSE_REP") public static EventBus getDefault()`
-- **Summary:** Returns the default `EventBus` instance.
+- **Summary:** Returns the shared bus with identifier `"default"`.
 - **Contract:**
-  - On a standard JVM its worker threads are daemon threads: they never keep the JVM alive, and deliveries still queued when the JVM exits may be abandoned.
-  - No hook is installed if that happens while the JVM is already shutting down or while a security manager denies `RuntimePermission("shutdownHooks")`.
+  - The JVM can deny the hook if shutdown has already started or a security manager denies `RuntimePermission("shutdownHooks")`.
   - The pool and its shutdown hook avoid application-defined thread groups when a regular top-level group is accessible.
   - Callbacks should restore any thread state they change.
   - Applications requiring a particular thread context or lifecycle should supply their own executor through #create(String, Executor) and shut it down when the application stops.
   - When installed, a JVM shutdown hook keeps this library's class loader reachable until exit.
-  - An application that bundles this library and must be unloadable should deliver only synchronously, supply a plain Executor or ForkJoinPool#commonPool() via #create(String, Executor), or load the library from a shared class loader.
+  - The `abacus-common` dependency can keep its own class loader reachable even if no hook is installed.
+  - An application that must be unloadable should therefore load both libraries from a shared class loader.
+  - If it bundles this library and shares only `abacus-common`, it should deliver only synchronously or supply a plain Executor or ForkJoinPool#commonPool() via #create(String, Executor).
 - **Parameters:**
   - (none)
 - **Returns:** the default `EventBus` instance
@@ -38,55 +39,42 @@ Routes events to Subscriber instances and public instance methods annotated with
   ```
 ##### create(...) -> EventBus
 - **Signature:** `public static EventBus create()`
-- **Summary:** Creates a new `EventBus` instance with a randomly generated identifier.
+- **Summary:** Creates an independent bus with a randomly generated identifier.
 - **Parameters:**
   - (none)
 - **Returns:** a new `EventBus` instance
-- **Examples:**
-  ```java
-  EventBus bus = EventBus.create();
-  ```
 - **Signature:** `public static EventBus create(final String identifier)`
-- **Summary:** Creates a new `EventBus` instance with the specified identifier.
+- **Summary:** Creates an independent bus with the given label.
 - **Parameters:**
-  - `identifier` (`String`) — a label for this `EventBus`, returned by #identifier(); it need not be unique and may be `null`
+  - `identifier` (`String`) — the label returned by #identifier(), possibly `null`
 - **Returns:** a new `EventBus` instance with the given identifier
-- **Examples:**
-  ```java
-  EventBus bus = EventBus.create("myEventBus");
-  ```
 - **Signature:** `public static EventBus create(final String identifier, final Executor executor)`
-- **Summary:** Creates a new `EventBus` instance with the specified identifier and executor.
+- **Summary:** Creates an independent bus that submits ThreadMode#THREAD_POOL_EXECUTOR deliveries to the given executor.
 - **Contract:**
-  - The executor is used for asynchronous event delivery when ThreadMode#THREAD_POOL_EXECUTOR is specified.
-  - If the supplied executor is an ExecutorService other than the shared default executor or ForkJoinPool#commonPool(), it is registered, by identity, with a single process-wide JVM shutdown hook.
-  - That can happen to a decorator over a pool, such as `Executors.newSingleThreadExecutor()`, while the pool behind it is still running queued deliveries; keep a reference to such an executor service, or shut it down yourself, when those deliveries must complete at exit.
+  - Close an ExecutorService when its work is complete.
+  - Tracking may also be unavailable if shutdown has begun or a security manager denies access.
 - **Parameters:**
-  - `identifier` (`String`) — a label for this `EventBus`, returned by #identifier(); it need not be unique and may be `null`
-  - `executor` (`Executor`) — the executor to use for asynchronous event delivery; must not be `null`
+  - `identifier` (`String`) — the label returned by #identifier(), possibly `null`
+  - `executor` (`Executor`) — the executor for handlers using ThreadMode#THREAD_POOL_EXECUTOR
 - **Returns:** a new `EventBus` instance with the given identifier and executor
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `executor` is `null`
 - **Examples:**
   ```java
-  ExecutorService executor = Executors.newFixedThreadPool(4);
-   EventBus bus = EventBus.create("myEventBus", executor);
+  try (ExecutorService executor = Executors.newFixedThreadPool(4)) {
+       EventBus bus = EventBus.create("notifications", executor);
+       bus.register((String message) -> System.out.println(message), "status", ThreadMode.THREAD_POOL_EXECUTOR);
+       bus.post("status", "ready");
+   } // waits for submitted tasks to finish
   ```
 
 #### Public Instance Methods
 ##### identifier(...) -> String
 - **Signature:** `public String identifier()`
-- **Summary:** Returns the identifier this `EventBus` was created with.
-- **Contract:**
-  - Returns `null` if the bus was created with a `null` identifier.
+- **Summary:** Returns the label assigned when this bus was created.
 - **Parameters:**
   - (none)
 - **Returns:** the identifier of this `EventBus`, possibly `null`
-- **Examples:**
-  ```java
-  EventBus bus = EventBus.create("myBus");
-   String id = bus.identifier();   // returns "myBus"
-  ```
 ##### toString(...) -> String
 - **Signature:** `@Override public String toString()`
 - **Summary:** Returns a short string representation of this bus including its #identifier().
@@ -95,14 +83,16 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Returns:** a diagnostic string for this `EventBus`
 ##### subscribers(...) -> List<Object>
 - **Signature:** `public List<Object> subscribers(final Class<?> eventType)`
-- **Summary:** Returns subscribers with at least one handler for the given type and no effective event ID.
+- **Summary:** Returns subscribers with at least one handler that has no event ID and accepts the given type.
 - **Parameters:**
   - `eventType` (`Class<?>`) — the proposed runtime type of an event, with primitive value types treated as their wrappers
 - **Returns:** a snapshot in unspecified order, with each subscriber instance included at most once
 - **Throws:**
   - `java.lang.IllegalArgumentException` — if `eventType` is `null`
 - **Signature:** `public List<Object> subscribers(final String eventId, final Class<?> eventType)`
-- **Summary:** Returns subscribers whose handlers match the ID and accept the given type.
+- **Summary:** Returns subscribers with at least one handler matching both the ID and the supplied type.
+- **Contract:**
+  - The type must satisfy every bound of the handler's resolved parameter.
 - **Parameters:**
   - `eventId` (`String`) — the ID to match, or `null` or empty for handlers without an ID
   - `eventType` (`Class<?>`) — the proposed runtime type of an event, with primitive value types treated as their wrappers
@@ -158,13 +148,18 @@ Routes events to Subscriber instances and public instance methods annotated with
 ##### register(...) -> EventBus
 - **Signature:** `public EventBus register(final Object subscriber)`
 - **Summary:** Registers a Subscriber or an object with public, single-argument Subscribe instance methods.
+- **Contract:**
+  - In a named module, the bus can call Subscriber#on(Object) directly when the compiler has supplied the required bridges.
+  - If none exists, open the handler's package to this library to avoid java.lang.reflect.InaccessibleObjectException.
+  - Its declaring interface must be accessible or its package open to the library.
+  - If several interfaces share a method signature, the proxy's interface order can determine which Method the invocation handler receives.
 - **Parameters:**
   - `subscriber` (`Object`) — the subscriber to register
 - **Returns:** this bus
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object`
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
-  - `java.lang.RuntimeException` — if a handler cannot be made accessible
+  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object`
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered
+  - `java.lang.RuntimeException` — if a handler cannot be made accessible, for example because its module does not open the package to this library
 - **See also:** #register(Object, String, ThreadMode)
 - **Signature:** `public EventBus register(final Object subscriber, final String eventId)`
 - **Summary:** Registers all handlers with an optional event ID override, preserving their thread modes.
@@ -173,9 +168,9 @@ Routes events to Subscriber instances and public instance methods annotated with
   - `eventId` (`String`) — the override, or `null` or empty to keep each handler's ID
 - **Returns:** this bus
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
-  - `java.lang.RuntimeException` — if a handler cannot be made accessible
+  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered
+  - `java.lang.RuntimeException` — if a handler cannot be made accessible, for example because its module does not open the package to this library
 - **See also:** #register(Object, String, ThreadMode)
 - **Signature:** `public EventBus register(final Object subscriber, final ThreadMode threadMode)`
 - **Summary:** Registers all handlers with an optional thread mode override, preserving their event IDs.
@@ -184,13 +179,14 @@ Routes events to Subscriber instances and public instance methods annotated with
   - `threadMode` (`ThreadMode`) — the override, or `null` to keep each handler's mode
 - **Returns:** this bus
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object`, or `threadMode` is unsupported
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
-  - `java.lang.RuntimeException` — if a handler cannot be made accessible
+  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object`, or `threadMode` is unsupported
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered
+  - `java.lang.RuntimeException` — if a handler cannot be made accessible, for example because its module does not open the package to this library
 - **See also:** #register(Object, String, ThreadMode)
 - **Signature:** `public EventBus register(final Object subscriber, final String eventId, final ThreadMode threadMode)`
-- **Summary:** Registers an object by identity.
+- **Summary:** Registers an object by identity, with optional event ID and thread mode overrides for all its handlers.
 - **Contract:**
+  - If installing the new routes fails, the previous registration and its filter history remain in effect.
   - Removing an event from that channel before its turn skips that replay even if the same object is posted again.
 - **Parameters:**
   - `subscriber` (`Object`) — the subscriber to register
@@ -198,9 +194,9 @@ Routes events to Subscriber instances and public instance methods annotated with
   - `threadMode` (`ThreadMode`) — the override, or `null` to keep each handler's mode
 - **Returns:** this bus
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
-  - `java.lang.RuntimeException` — if a handler cannot be made accessible
+  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered
+  - `java.lang.RuntimeException` — if a handler cannot be made accessible, for example because its module does not open the package to this library
 - **Examples:**
   ```java
   bus.register(mySubscriber, "userEvents", ThreadMode.THREAD_POOL_EXECUTOR);
@@ -213,9 +209,9 @@ Routes events to Subscriber instances and public instance methods annotated with
   - `eventId` (`String`) — the override, or `null` or empty to keep each handler's ID
 - **Returns:** this bus
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
-  - `java.lang.RuntimeException` — if a handler cannot be made accessible
+  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered
+  - `java.lang.RuntimeException` — if a handler cannot be made accessible, for example because its module does not open the package to this library
 - **Examples:**
   ```java
   bus.register((String message) -> System.out.println(message), "messages");
@@ -229,13 +225,15 @@ Routes events to Subscriber instances and public instance methods annotated with
   - `threadMode` (`ThreadMode`) — the override, or `null` to keep each handler's mode
 - **Returns:** this bus
 - **Throws:**
-  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported
-  - `java.lang.TypeNotPresentException` — if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered
-  - `java.lang.RuntimeException` — if a handler cannot be made accessible
+  - `java.lang.IllegalArgumentException` — if `subscriber` is `null`, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported
+  - `java.lang.TypeNotPresentException` — if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered
+  - `java.lang.RuntimeException` — if a handler cannot be made accessible, for example because its module does not open the package to this library
 - **See also:** #register(Object, String, ThreadMode)
 ##### unregister(...) -> EventBus
 - **Signature:** `public EventBus unregister(final Object subscriber)`
 - **Summary:** Removes every handler belonging to this exact subscriber instance.
+- **Contract:**
+  - Retained events stay on the bus and can be replayed if the subscriber registers again.
 - **Parameters:**
   - `subscriber` (`Object`) — the instance originally passed to `register`
 - **Returns:** this bus
@@ -250,7 +248,7 @@ Routes events to Subscriber instances and public instance methods annotated with
 - **Signature:** `public EventBus post(final String eventId, final Object event)`
 - **Summary:** Posts the same event object to matching handlers in unspecified order.
 - **Contract:**
-  - If a callback throws InterruptedException, the bus also restores the interrupt status of the thread that ran it.
+  - If a callback, a deduplication comparison or the executor throws InterruptedException, the bus also restores the interrupt status of the thread it was thrown on.
   - If an executor queues a task and then throws before delivery begins, a handler using throttling or deduplication releases its pending attempt and skips the late task.
   - A handler with neither filter can still run if the executor later executes the task.
 - **Parameters:**
@@ -284,7 +282,7 @@ Routes events to Subscriber instances and public instance methods annotated with
   ```
 ##### removeStickyEvent(...) -> boolean
 - **Signature:** `public boolean removeStickyEvent(final Object event)`
-- **Summary:** Removes this instance if retained without an ID.
+- **Summary:** Removes an event only if the same instance is retained without an ID.
 - **Parameters:**
   - `event` (`Object`) — the original event instance
 - **Returns:** `true` if the event was removed, or `false` if `event` is `null` or not retained without an ID
@@ -312,7 +310,7 @@ Routes events to Subscriber instances and public instance methods annotated with
   - `java.lang.IllegalArgumentException` — if `eventType` is `null`
 ##### removeAllStickyEvents(...) -> boolean
 - **Signature:** `public boolean removeAllStickyEvents()`
-- **Summary:** Clears all retained events across every ID.
+- **Summary:** Clears all retained events across every ID in one operation.
 - **Parameters:**
   - (none)
 - **Returns:** `true` if any event was removed
@@ -380,6 +378,7 @@ Marks a public instance method as an EventBus handler.
 - **Summary:** Sets the minimum elapsed time between accepted attempts for this handler.
 - **Contract:**
   - Timing starts when the bus accepts the event, regardless of when the callback starts or finishes.
+  - With #deduplicate() enabled, it must also differ from the last accepted event.
 - **Parameters:**
   - (none)
 - **Returns:** the interval in milliseconds, with zero or a negative value disabling throttling
@@ -389,14 +388,13 @@ Marks a public instance method as an EventBus handler.
 - **Contract:**
   - For example, given `A, A, B, A`, the handler accepts `A, B, A` if throttling is disabled.
   - The comparison runs outside the handler lock and can repeat if a concurrent or reentrant post changes the previous event.
-  - With asynchronous delivery, a concurrent post arriving while an intervening submission is still in flight can be admitted even if that intervening submission is subsequently rejected.
   - If the comparison throws an exception, the bus logs it and skips this handler without recording the incoming event.
 - **Parameters:**
   - (none)
 - **Returns:** `true` to suppress consecutive duplicates
 
 ### Interface Subscriber (com.landawn.abacus.eventbus.Subscriber)
-Receives matching events through a single callback.
+Receives matching events through #on(Object).
 
 **Thread-safety:** unspecified
 **Nullability:** unspecified

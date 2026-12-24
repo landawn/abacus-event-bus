@@ -12,6 +12,7 @@ import java.lang.reflect.UndeclaredThrowableException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import org.apache.logging.log4j.Level;
@@ -190,6 +191,82 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertFalse(Thread.interrupted());
             assertEquals(List.of("event"), received);
         });
+    }
+
+    @Test
+    void post_whenWrapperCauseThrows_continuesWithoutInterrupting() {
+        // Disable backend exception formatting so only the bus inspects the wrapper.
+        withLogs(Level.OFF, logs -> {
+            var failure = new UndeclaredThrowableException(null) {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Throwable getCause() {
+                    throw new AssertionError("broken cause");
+                }
+            };
+            List<String> received = new ArrayList<>();
+            EventBus bus = EventBus.create().register((Subscriber<String>) event -> {
+                throw failure;
+            }, "id").register((Subscriber<String>) received::add, "id");
+
+            assertDoesNotThrow(() -> bus.post("id", "event"));
+            assertFalse(Thread.interrupted());
+            assertEquals(List.of("event"), received);
+        });
+    }
+
+    @Test
+    void post_whenDirectSubscriberThrowsInvocationTargetException_logsTheActualCallbackFailure() {
+        withLogs(Level.INFO, logs -> {
+            InvocationTargetException failure = new InvocationTargetException(new IllegalStateException("target"), "callback failure");
+            EventBus bus = EventBus.create().register((Subscriber<String>) event -> throwUnchecked(failure), "id");
+
+            bus.post("id", "event");
+
+            assertTrue(logs.stream().anyMatch(log -> log.getThrown() == failure));
+        });
+    }
+
+    @Test
+    void register_whenRejectedReplayHasUnreadableCause_allowsRetry() {
+        // Only the bus should inspect the wrapper. An appender may also call getCause() when logging is enabled.
+        withLogs(Level.OFF, logs -> {
+            var rejection = new UndeclaredThrowableException(new RejectedExecutionException()) {
+                private static final long serialVersionUID = 1L;
+
+                @Override
+                public Throwable getCause() {
+                    throw new IllegalStateException("unreadable cause");
+                }
+            };
+            AtomicInteger submissions = new AtomicInteger();
+            EventBus bus = EventBus.create("replay", task -> {
+                if (submissions.incrementAndGet() == 1) {
+                    throw rejection;
+                }
+                task.run();
+            }).postSticky("event");
+            List<String> received = new ArrayList<>();
+            bus.register(new Object() {
+                @Subscribe(sticky = true, deduplicate = true, threadMode = ThreadMode.THREAD_POOL_EXECUTOR)
+                public void on(String event) {
+                    received.add(event);
+                }
+            });
+
+            assertFalse(Thread.interrupted());
+            assertTrue(received.isEmpty());
+            bus.post("event");
+            assertEquals(2, submissions.get());
+            assertEquals(List.of("event"), received);
+        });
+    }
+
+    // A callback implemented in another JVM language can propagate a checked exception directly.
+    @SuppressWarnings("unchecked")
+    private static <E extends Throwable> void throwUnchecked(Throwable failure) throws E {
+        throw (E) failure;
     }
 
     @Test

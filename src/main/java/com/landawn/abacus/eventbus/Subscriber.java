@@ -15,8 +15,9 @@
 package com.landawn.abacus.eventbus;
 
 /**
- * Receives matching events through a single callback. Keep the registered instance to pass to
- * {@link EventBus#unregister(Object)} when the subscriber is no longer needed.
+ * Receives matching events through {@link #on(Object)}. Keep the registered instance to pass to
+ * {@link EventBus#unregister(Object)} when the subscriber is no longer needed. Evaluating the same
+ * lambda or method reference again can produce a different instance.
  *
  * <p>The bus resolves {@code E} from the implementation's generic superclasses and interfaces.
  * A named or anonymous implementation of {@code Subscriber<String>} receives strings. A lambda
@@ -43,10 +44,13 @@ package com.landawn.abacus.eventbus;
  * }</pre>
  *
  * <p>A lambda or method reference targeting {@code Subscriber<String>} directly loses the type
- * argument at runtime. The bus treats it as an unannotated {@code Subscriber<Object>}. All such
- * subscribers require a non-empty event ID or registration throws {@link IllegalArgumentException}.
- * The bus attempts delivery of every event with that ID, so use one payload type per ID to avoid
- * cast failures inside the callback. The same ID requirement applies to any implementation
+ * argument at runtime. The bus treats it as an unannotated {@code Subscriber<Object>} and requires
+ * a non-empty event ID. It attempts delivery of every event with that ID, so use one payload type
+ * per ID to avoid cast failures inside the callback. For example, after registering a string lambda,
+ * {@code bus.hasSubscribers("status", Integer.class)} can return {@code true} even though the
+ * lambda expects strings.</p>
+ *
+ * <p>Registration without an ID throws {@link IllegalArgumentException} for any implementation
  * whose unannotated callback resolves to {@code Object} (including named, anonymous, raw or
  * unbounded generic implementations). Annotate that callback with {@link Subscribe} to receive
  * all event types without an ID.</p>
@@ -71,7 +75,8 @@ public interface Subscriber<E> {
      * Handles an event selected by the bus. By default, the callback runs synchronously on the
      * posting thread or, for sticky replay, the registering thread. A registration override takes
      * precedence over the annotated {@link Subscribe#threadMode() thread mode}. The same callback
-     * can run concurrently on multiple threads.
+     * can run concurrently on multiple threads. The bus passes the original event instance to
+     * each matching callback, so mutations can be visible to other subscribers.
      *
      * <p>The bus catches and logs callback failures (including {@link Error}). After an
      * {@link InterruptedException} it also restores the thread's interrupt status. Calling this method

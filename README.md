@@ -29,7 +29,7 @@ A lightweight, thread-safe Java event bus for communication between loosely coup
 
 `abacus-common` has Maven's `provided` scope in this project. Applications must supply it at runtime. The examples use the versions in this checkout's `pom.xml`.
 
-Maven and Gradle bring in `org.ow2.asm:asm` transitively for resolving overloaded primitive callbacks. When using the Java module path, resolve ASM with `requires org.objectweb.asm;` in your application module or `--add-modules org.objectweb.asm` at launch.
+Maven and Gradle bring in `org.ow2.asm:asm` transitively for resolving overloaded primitive callbacks and generic handlers whose enclosing method or constructor mentions a missing class. When using the Java module path, resolve ASM with `requires org.objectweb.asm;` in your application module or `--add-modules org.objectweb.asm` at launch.
 
 ### Maven
 

@@ -2,16 +2,16 @@
   "library": {
     "name": "abacus-event-bus",
     "version": "1.1.2",
-    "generated_at": "2026-12-23",
+    "generated_at": "2026-12-24",
     "java_target": "21",
     "source": {
-      "git_sha": "ec453a9b99374d2794cfe7697f9b939286ada98c"
+      "git_sha": "1667cdddcb120967d9cc871cc902979b7a685099"
     }
   },
   "packages": [
     {
       "name": "com.landawn.abacus.eventbus",
-      "summary": "Publishes Java objects to matching handlers on a thread-safe EventBus.",
+      "summary": "Provides a thread-safe EventBus for publishing Java objects to matching handlers.",
       "types": [
         {
           "fqn": "com.landawn.abacus.eventbus.EventBus",
@@ -43,16 +43,17 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Returns the default `EventBus` instance.",
+              "javadoc_summary": "Returns the shared bus with identifier `\"default\"`.",
               "returns": "the default `EventBus` instance",
               "contract": [
-                "On a standard JVM its worker threads are daemon threads: they never keep the JVM alive, and deliveries still queued when the JVM exits may be abandoned.",
-                "No hook is installed if that happens while the JVM is already shutting down or while a security manager denies `RuntimePermission(\"shutdownHooks\")`.",
+                "The JVM can deny the hook if shutdown has already started or a security manager denies `RuntimePermission(\"shutdownHooks\")`.",
                 "The pool and its shutdown hook avoid application-defined thread groups when a regular top-level group is accessible.",
                 "Callbacks should restore any thread state they change.",
                 "Applications requiring a particular thread context or lifecycle should supply their own executor through #create(String, Executor) and shut it down when the application stops.",
                 "When installed, a JVM shutdown hook keeps this library's class loader reachable until exit.",
-                "An application that bundles this library and must be unloadable should deliver only synchronously, supply a plain Executor or ForkJoinPool#commonPool() via #create(String, Executor), or load the library from a shared class loader."
+                "The `abacus-common` dependency can keep its own class loader reachable even if no hook is installed.",
+                "An application that must be unloadable should therefore load both libraries from a shared class loader.",
+                "If it bundles this library and shares only `abacus-common`, it should deliver only synchronously or supply a plain Executor or ForkJoinPool#commonPool() via #create(String, Executor)."
               ],
               "api_notes": [],
               "implementation_notes": [],
@@ -74,14 +75,12 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Creates a new `EventBus` instance with a randomly generated identifier.",
+              "javadoc_summary": "Creates an independent bus with a randomly generated identifier.",
               "returns": "a new `EventBus` instance",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "EventBus bus = EventBus.create();"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -99,19 +98,17 @@
                 {
                   "name": "identifier",
                   "type": "String",
-                  "javadoc": "a label for this `EventBus`, returned by #identifier(); it need not be unique and may be `null`",
+                  "javadoc": "the label returned by #identifier(), possibly `null`",
                   "nullability": "unspecified"
                 }
               ],
               "throws": [],
-              "javadoc_summary": "Creates a new `EventBus` instance with the specified identifier.",
+              "javadoc_summary": "Creates an independent bus with the given label.",
               "returns": "a new `EventBus` instance with the given identifier",
               "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "EventBus bus = EventBus.create(\"myEventBus\");"
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -129,13 +126,13 @@
                 {
                   "name": "identifier",
                   "type": "String",
-                  "javadoc": "a label for this `EventBus`, returned by #identifier(); it need not be unique and may be `null`",
+                  "javadoc": "the label returned by #identifier(), possibly `null`",
                   "nullability": "unspecified"
                 },
                 {
                   "name": "executor",
                   "type": "Executor",
-                  "javadoc": "the executor to use for asynchronous event delivery; must not be `null`",
+                  "javadoc": "the executor for handlers using ThreadMode#THREAD_POOL_EXECUTOR",
                   "nullability": "unspecified"
                 }
               ],
@@ -145,17 +142,16 @@
                   "condition": "if `executor` is `null`"
                 }
               ],
-              "javadoc_summary": "Creates a new `EventBus` instance with the specified identifier and executor.",
+              "javadoc_summary": "Creates an independent bus that submits ThreadMode#THREAD_POOL_EXECUTOR deliveries to the given executor.",
               "returns": "a new `EventBus` instance with the given identifier and executor",
               "contract": [
-                "The executor is used for asynchronous event delivery when ThreadMode#THREAD_POOL_EXECUTOR is specified.",
-                "If the supplied executor is an ExecutorService other than the shared default executor or ForkJoinPool#commonPool(), it is registered, by identity, with a single process-wide JVM shutdown hook.",
-                "That can happen to a decorator over a pool, such as `Executors.newSingleThreadExecutor()`, while the pool behind it is still running queued deliveries; keep a reference to such an executor service, or shut it down yourself, when those deliveries must complete at exit."
+                "Close an ExecutorService when its work is complete.",
+                "Tracking may also be unavailable if shutdown has begun or a security manager denies access."
               ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [
-                "ExecutorService executor = Executors.newFixedThreadPool(4);\n EventBus bus = EventBus.create(\"myEventBus\", executor);"
+                "try (ExecutorService executor = Executors.newFixedThreadPool(4)) {\n     EventBus bus = EventBus.create(\"notifications\", executor);\n     bus.register((String message) -> System.out.println(message), \"status\", ThreadMode.THREAD_POOL_EXECUTOR);\n     bus.post(\"status\", \"ready\");\n } // waits for submitted tasks to finish"
               ],
               "see_also": []
             },
@@ -171,16 +167,12 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Returns the identifier this `EventBus` was created with.",
+              "javadoc_summary": "Returns the label assigned when this bus was created.",
               "returns": "the identifier of this `EventBus`, possibly `null`",
-              "contract": [
-                "Returns `null` if the bus was created with a `null` identifier."
-              ],
+              "contract": [],
               "api_notes": [],
               "implementation_notes": [],
-              "examples": [
-                "EventBus bus = EventBus.create(\"myBus\");\n String id = bus.identifier();   // returns \"myBus\""
-              ],
+              "examples": [],
               "see_also": []
             },
             {
@@ -227,7 +219,7 @@
                   "condition": "if `eventType` is `null`"
                 }
               ],
-              "javadoc_summary": "Returns subscribers with at least one handler for the given type and no effective event ID.",
+              "javadoc_summary": "Returns subscribers with at least one handler that has no event ID and accepts the given type.",
               "returns": "a snapshot in unspecified order, with each subscriber instance included at most once",
               "contract": [],
               "api_notes": [],
@@ -265,9 +257,11 @@
                   "condition": "if `eventType` is `null`"
                 }
               ],
-              "javadoc_summary": "Returns subscribers whose handlers match the ID and accept the given type.",
+              "javadoc_summary": "Returns subscribers with at least one handler matching both the ID and the supplied type.",
               "returns": "a snapshot in unspecified order, with each subscriber instance included at most once",
-              "contract": [],
+              "contract": [
+                "The type must satisfy every bound of the handler's resolved parameter."
+              ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],
@@ -452,20 +446,25 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object`"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object`"
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a handler cannot be made accessible"
+                  "condition": "if a handler cannot be made accessible, for example because its module does not open the package to this library"
                 }
               ],
               "javadoc_summary": "Registers a Subscriber or an object with public, single-argument Subscribe instance methods.",
               "returns": "this bus",
-              "contract": [],
+              "contract": [
+                "In a named module, the bus can call Subscriber#on(Object) directly when the compiler has supplied the required bridges.",
+                "If none exists, open the handler's package to this library to avoid java.lang.reflect.InaccessibleObjectException.",
+                "Its declaring interface must be accessible or its package open to the library.",
+                "If several interfaces share a method signature, the proxy's interface order can determine which Method the invocation handler receives."
+              ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],
@@ -500,15 +499,15 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty"
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a handler cannot be made accessible"
+                  "condition": "if a handler cannot be made accessible, for example because its module does not open the package to this library"
                 }
               ],
               "javadoc_summary": "Registers all handlers with an optional event ID override, preserving their thread modes.",
@@ -548,15 +547,15 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object`, or `threadMode` is unsupported"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object`, or `threadMode` is unsupported"
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a handler cannot be made accessible"
+                  "condition": "if a handler cannot be made accessible, for example because its module does not open the package to this library"
                 }
               ],
               "javadoc_summary": "Registers all handlers with an optional thread mode override, preserving their event IDs.",
@@ -602,20 +601,21 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported"
+                  "condition": "if `subscriber` is `null`, has no handlers, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported"
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a handler cannot be made accessible"
+                  "condition": "if a handler cannot be made accessible, for example because its module does not open the package to this library"
                 }
               ],
-              "javadoc_summary": "Registers an object by identity.",
+              "javadoc_summary": "Registers an object by identity, with optional event ID and thread mode overrides for all its handlers.",
               "returns": "this bus",
               "contract": [
+                "If installing the new routes fails, the previous registration and its filter history remain in effect.",
                 "Removing an event from that channel before its turn skips that replay even if the same object is posted again."
               ],
               "api_notes": [],
@@ -661,15 +661,15 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty"
+                  "condition": "if `subscriber` is `null`, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, or has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty"
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a handler cannot be made accessible"
+                  "condition": "if a handler cannot be made accessible, for example because its module does not open the package to this library"
                 }
               ],
               "javadoc_summary": "Registers a functional subscriber with an optional event ID override.",
@@ -724,15 +724,15 @@
               "throws": [
                 {
                   "type": "java.lang.IllegalArgumentException",
-                  "condition": "if `subscriber` is `null`, has an invalid Subscribe declaration, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported"
+                  "condition": "if `subscriber` is `null`, has an invalid Subscribe declaration or ambiguous primitive overload, inherits conflicting handler settings or event types, has an unannotated Subscriber#on(Object) resolving to `Object` when `eventId` is `null` or empty, or `threadMode` is unsupported"
                 },
                 {
                   "type": "java.lang.TypeNotPresentException",
-                  "condition": "if a handler depends on generic type information from a supertype whose type arguments or their bounds cannot be loaded and cannot be unambiguously recovered"
+                  "condition": "if a handler depends on generic arguments or bounds from a supertype or enclosing declaration that cannot be loaded or unambiguously recovered"
                 },
                 {
                   "type": "java.lang.RuntimeException",
-                  "condition": "if a handler cannot be made accessible"
+                  "condition": "if a handler cannot be made accessible, for example because its module does not open the package to this library"
                 }
               ],
               "javadoc_summary": "Registers a functional subscriber with optional event ID and thread mode overrides.",
@@ -766,7 +766,9 @@
               "throws": [],
               "javadoc_summary": "Removes every handler belonging to this exact subscriber instance.",
               "returns": "this bus",
-              "contract": [],
+              "contract": [
+                "Retained events stay on the bus and can be replayed if the subscriber registers again."
+              ],
               "api_notes": [],
               "implementation_notes": [],
               "examples": [],
@@ -837,7 +839,7 @@
               "javadoc_summary": "Posts the same event object to matching handlers in unspecified order.",
               "returns": "this bus, regardless of the number of matches",
               "contract": [
-                "If a callback throws InterruptedException, the bus also restores the interrupt status of the thread that ran it.",
+                "If a callback, a deduplication comparison or the executor throws InterruptedException, the bus also restores the interrupt status of the thread it was thrown on.",
                 "If an executor queues a task and then throws before delivery begins, a handler using throttling or deduplication releases its pending attempt and skips the late task.",
                 "A handler with neither filter can still run if the executor later executes the task."
               ],
@@ -937,7 +939,7 @@
                 }
               ],
               "throws": [],
-              "javadoc_summary": "Removes this instance if retained without an ID.",
+              "javadoc_summary": "Removes an event only if the same instance is retained without an ID.",
               "returns": "`true` if the event was removed, or `false` if `event` is `null` or not retained without an ID",
               "contract": [],
               "api_notes": [],
@@ -1060,7 +1062,7 @@
               "type_params": [],
               "params": [],
               "throws": [],
-              "javadoc_summary": "Clears all retained events across every ID.",
+              "javadoc_summary": "Clears all retained events across every ID in one operation.",
               "returns": "`true` if any event was removed",
               "contract": [],
               "api_notes": [],
@@ -1282,7 +1284,8 @@
               "javadoc_summary": "Sets the minimum elapsed time between accepted attempts for this handler.",
               "returns": "the interval in milliseconds, with zero or a negative value disabling throttling",
               "contract": [
-                "Timing starts when the bus accepts the event, regardless of when the callback starts or finishes."
+                "Timing starts when the bus accepts the event, regardless of when the callback starts or finishes.",
+                "With #deduplicate() enabled, it must also differ from the last accepted event."
               ],
               "api_notes": [],
               "implementation_notes": [],
@@ -1307,7 +1310,6 @@
               "contract": [
                 "For example, given `A, A, B, A`, the handler accepts `A, B, A` if throttling is disabled.",
                 "The comparison runs outside the handler lock and can repeat if a concurrent or reentrant post changes the previous event.",
-                "With asynchronous delivery, a concurrent post arriving while an intervening submission is still in flight can be admitted even if that intervening submission is subsequently rejected.",
                 "If the comparison throws an exception, the bus logs it and skips this handler without recording the incoming event."
               ],
               "api_notes": [],
@@ -1329,7 +1331,7 @@
             "abstract"
           ],
           "annotations": [],
-          "javadoc_summary": "Receives matching events through a single callback.",
+          "javadoc_summary": "Receives matching events through #on(Object).",
           "thread_safety": "unspecified",
           "nullability": "unspecified",
           "permitted_subtypes": [],

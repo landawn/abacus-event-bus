@@ -31,6 +31,10 @@ import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 import org.objectweb.asm.ClassReader;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.ClassWriter;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ClassUtil;
@@ -502,6 +506,34 @@ public class EventBusGenericTest extends TestBase {
                 """));
     }
 
+    /** Eclipse omits the bridge from on(CharSequence) to on(String) in these subscribers, so the bus calls on(String) reflectively. */
+    @Test
+    void register_whenHiddenSubscriberLacksBridge_invokesOverloadThroughExportedInterface(@TempDir Path directory) throws Exception {
+        assertEquals("[annotated, plain]", runNamedModule(directory, "exports app.handlers;", """
+                package app.handlers;
+                import com.landawn.abacus.eventbus.*;
+                public class Main {
+                    static final java.util.List<String> SEEN = new java.util.ArrayList<>();
+                    public interface TextHandler { void on(String event); }
+                    static abstract class Annotated<T extends CharSequence> implements Subscriber<T> {
+                        @Override @Subscribe public abstract void on(T event);
+                        public void on(String event) { SEEN.add(event); }
+                    }
+                    static abstract class Plain<T extends CharSequence> implements Subscriber<T> {
+                        @Override public abstract void on(T event);
+                        public void on(String event) { SEEN.add(event); }
+                    }
+                    static class HiddenAnnotated extends Annotated<String> implements TextHandler { }
+                    static class HiddenPlain extends Plain<String> implements TextHandler { }
+                    public static void main(String[] args) {
+                        EventBus.create().register(new HiddenAnnotated()).post("annotated");
+                        EventBus.create().register(new HiddenPlain()).post("plain");
+                        System.out.print("RESULT=" + SEEN);
+                    }
+                }
+                """, "HiddenAnnotated", "HiddenPlain"));
+    }
+
     /** Proxies receive the annotated Method reflectively. An ordinary Subscriber uses the direct interface call. */
     @Test
     void register_whenAnnotatedProxyInterfaceIsInClosedPackage_requiresAccessOnlyForProxy(@TempDir Path directory) throws Exception {
@@ -533,8 +565,31 @@ public class EventBusGenericTest extends TestBase {
                 """));
     }
 
-    /** Compiles {@code app.handlers.Main} into a named module, runs it in a child JVM and returns what it printed after {@code RESULT=}. */
-    private static String runNamedModule(Path directory, String packageDirective, String mainSource) throws Exception {
+    /** Removes the bridges that javac, unlike Eclipse, generates in the given class file. */
+    private static void removeBridges(Path classFile) throws Exception {
+        final ClassReader reader = new ClassReader(Files.readAllBytes(classFile));
+        final ClassWriter writer = new ClassWriter(reader, 0);
+        final int[] removed = { 0 };
+        reader.accept(new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if ((access & Opcodes.ACC_BRIDGE) != 0) {
+                    removed[0]++;
+                    return null;
+                }
+                return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        }, 0);
+        assertTrue(removed[0] > 0, "Expected a bridge in " + classFile);
+        Files.write(classFile, writer.toByteArray());
+    }
+
+    /**
+     * Compiles {@code app.handlers.Main} into a named module, runs it in a child JVM and returns what it printed after {@code RESULT=}.
+     *
+     * @param withoutBridges nested classes of {@code Main} to strip of compiler bridges
+     */
+    private static String runNamedModule(Path directory, String packageDirective, String mainSource, String... withoutBridges) throws Exception {
         // EventBus and abacus-common become separate automatic modules.
         final JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
         assertNotNull(compiler, "This test requires a JDK");
@@ -560,6 +615,9 @@ public class EventBusGenericTest extends TestBase {
         final Path classes = directory.resolve("classes");
         assertEquals(0, compiler.run(null, null, null, "-nowarn", "-d", classes.toString(), "--module-path", modules.toString(),
                 directory.resolve("src/module-info.java").toString(), source.resolve("Main.java").toString()));
+        for (final String nested : withoutBridges) {
+            removeBridges(classes.resolve("app/handlers/Main$" + nested + ".class"));
+        }
 
         final Path output = directory.resolve("output.txt");
         final List<String> command = new ArrayList<>();

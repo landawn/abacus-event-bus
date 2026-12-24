@@ -13,18 +13,34 @@
  */
 
 /**
- * Publishes Java objects to matching handlers on a thread-safe {@link EventBus}.
+ * Provides a thread-safe {@link EventBus} for publishing Java objects to matching handlers.
  * Use {@link EventBus#create()} for an independent bus or {@link EventBus#getDefault()} for the
- * shared default instance.
+ * shared default instance. A bus's {@link EventBus#identifier() label} is independent of the
+ * event IDs used for routing.
+ *
+ * <pre>{@code
+ * EventBus bus = EventBus.create();
+ * Subscriber<String> listener = System.out::println;
+ * bus.register(listener, "status");
+ * try {
+ *     bus.post("status", "ready");
+ * } finally {
+ *     bus.unregister(listener);
+ * }
+ * }</pre>
  *
  * <p>Register a {@link Subscriber} or an object with public instance methods annotated with
  * {@link Subscribe}. The bus routes each event by its runtime class and an optional event ID.
- * Handlers without an ID receive only posts without an ID. The bus tracks subscribers by identity,
- * so keep the same instance for {@link EventBus#unregister(Object)}. Use
+ * Handlers without an ID receive only posts without an ID. A lambda or method reference targeting
+ * {@code Subscriber<E>} directly loses its type argument at runtime, so give it a non-empty ID
+ * and use that ID for one payload type. The bus tracks subscribers by identity.</p>
+ *
+ * <p>Use
  * {@link EventBus#hasSubscribers(Class)} to check unqualified handlers,
  * {@link EventBus#hasSubscribers(String, Class)} to check a specific ID (passing {@code null} or an
  * empty string for unqualified posts), and {@link EventBus#hasAnySubscribers(Class)} to check across
- * all IDs.</p>
+ * all IDs. These queries check routing only. Delivery filters, concurrent registration changes
+ * and executor rejection can still prevent a callback.</p>
  *
  * <p>Handlers run synchronously by default. {@link Subscribe#threadMode()} controls executor delivery,
  * and {@link Subscribe#sticky()} requests replay of retained events. {@link Subscribe#strictEventType()},
@@ -36,7 +52,7 @@
  * for {@link EventBus#removeStickyEvent(String, Object)}.</p>
  *
  * <p>Concurrent posts can invoke the same handler concurrently. An executor may also run callbacks
- * concurrently and out of posting order even with a single publisher. The bus logs callback failures
- * and continues delivery to other handlers.</p>
+ * concurrently and out of posting order even with a single publisher. See
+ * {@link EventBus#post(String, Object)} for failure handling and interrupt behavior.</p>
  */
 package com.landawn.abacus.eventbus;

@@ -75,8 +75,31 @@ class EventBusWorkerIsolationTest extends TestBase {
         // A container can put its own ThreadGroup subclass directly below the system group.
         // Retaining even the group object then keeps the defining application loader alive.
         ThreadGroup application = new ThreadGroup(system, "application") {
+            @Override
+            public int activeGroupCount() {
+                if (Thread.currentThread().getThreadGroup() == this) {
+                    throw new AssertionError("Selecting a worker group must not call application group methods");
+                }
+                return super.activeGroupCount();
+            }
         };
         assertUsesMainGroup(application);
+    }
+
+    @Test
+    void regularChildGroup_whenManyGroupsPrecedeMain_stillPrefersMain() throws Exception {
+        ThreadGroup root = new ThreadGroup("root");
+        // Retain all children so a partial enumeration cannot appear complete after GC.
+        ThreadGroup[] groups = new ThreadGroup[32];
+        for (int i = 0; i < groups.length; i++) {
+            groups[i] = new ThreadGroup(root, "group-" + i);
+        }
+        ThreadGroup main = new ThreadGroup(root, "main");
+        Method lookup = EventBus.class.getDeclaredMethod("regularChildGroup", ThreadGroup.class);
+        lookup.setAccessible(true);
+
+        assertSame(main, lookup.invoke(null, root));
+        Reference.reachabilityFence(groups);
     }
 
     private static void assertUsesMainGroup(ThreadGroup postingGroup) throws Exception {

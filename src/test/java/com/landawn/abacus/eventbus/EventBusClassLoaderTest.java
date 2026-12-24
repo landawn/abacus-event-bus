@@ -77,6 +77,18 @@ public class EventBusClassLoaderTest extends TestBase {
     public static class DisposableEvent {
     }
 
+    @Test
+    void register_whenClassWithoutHandlersCannotLoadItsOwner_reportsInvalidSubscriber() throws Exception {
+        ClassLoader loader = fixtureLoader(EventBusClassLoaderTest.class, DisposableEvent.class);
+        Object invalid = loader.loadClass(DisposableEvent.class.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create();
+
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> bus.register(invalid));
+
+        assertTrue(failure.getMessage().contains(invalid.getClass().getName()));
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
     public static class GenericOverloads<T> {
         public void on(Set<DisposableEvent> unrelated) {
             throw new AssertionError("An inherited overload must be ignored");
@@ -420,6 +432,10 @@ public class EventBusClassLoaderTest extends TestBase {
     }
 
     static ClassLoader fixtureLoader(Class<?> unavailable, Class<?>... fixtures) throws Exception {
+        return fixtureLoader(unavailable, true, fixtures);
+    }
+
+    private static ClassLoader fixtureLoader(Class<?> unavailable, boolean exposeBytecode, Class<?>... fixtures) throws Exception {
         Map<String, byte[]> definitions = new HashMap<>();
         for (Class<?> fixture : fixtures) {
             String name = fixture.getName();
@@ -428,11 +444,16 @@ public class EventBusClassLoaderTest extends TestBase {
                 definitions.put(name, input.readAllBytes());
             }
         }
-        return definingLoader(unavailable, definitions);
+        return definingLoader(unavailable, definitions, exposeBytecode);
     }
 
-    private static ClassLoader definingLoader(Class<?> unavailable, Map<String, byte[]> definitions) {
+    private static ClassLoader definingLoader(Class<?> unavailable, Map<String, byte[]> definitions, boolean exposeBytecode) {
         return new ClassLoader(EventBusClassLoaderTest.class.getClassLoader()) {
+            @Override
+            public InputStream getResourceAsStream(String resource) {
+                return exposeBytecode || !resource.endsWith(".class") ? super.getResourceAsStream(resource) : null;
+            }
+
             @Override
             protected Class<?> loadClass(String requested, boolean resolve) throws ClassNotFoundException {
                 if (unavailable != null && requested.equals(unavailable.getName())) {
@@ -530,6 +551,46 @@ public class EventBusClassLoaderTest extends TestBase {
 
         EventBus bus = EventBus.create();
         assertThrows(TypeNotPresentException.class, () -> bus.register(listener, "id"));
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    public static class IntersectionOwner<T extends Number & OptionalInterface> {
+        public class Indirect extends Relay<T> {
+        }
+
+        public class Direct extends NumericFixture {
+            @Subscribe
+            public void on(T event) {
+                received.add(event);
+            }
+        }
+    }
+
+    public static class InheritedWildcardHandler extends IntersectionOwner<?>.Indirect {
+        public InheritedWildcardHandler() {
+            new IntersectionOwner<>().super();
+        }
+    }
+
+    public static class DirectWildcardHandler extends IntersectionOwner<?>.Direct {
+        public DirectWildcardHandler() {
+            new IntersectionOwner<>().super();
+        }
+    }
+
+    /** The direct method still declares Number, but Relay.on erases its parameter to Object. */
+    @ParameterizedTest
+    @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
+    void register_whenWildcardOwnerBoundIsMissing_requiresARecoverableParameter(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusClassLoaderTest.class, OptionalInterface.class, IntersectionOwner.class,
+                IntersectionOwner.Indirect.class, IntersectionOwner.Direct.class, InheritedWildcardHandler.class, DirectWildcardHandler.class, Relay.class);
+        NumericFixture direct = (NumericFixture) loader.loadClass(DirectWildcardHandler.class.getName()).getConstructor().newInstance();
+        EventBus.create().register(direct).post("ignored").post(7);
+        assertEquals(List.of(7), direct.received);
+
+        Object inherited = loader.loadClass(InheritedWildcardHandler.class.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create();
+        assertThrows(TypeNotPresentException.class, () -> bus.register(inherited, "id"));
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -846,6 +907,27 @@ public class EventBusClassLoaderTest extends TestBase {
         assertEquals(List.of("accepted"), relay.received);
     }
 
+    public abstract static class AnnotatedRelay<T extends CharSequence> extends NumericFixture {
+        @Subscribe(eventId = "text")
+        public abstract void on(T event);
+
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    public static class AnnotatedStringRelay extends AnnotatedRelay<String> {
+    }
+
+    @Test
+    void register_whenAnnotatedAbstractHandlerLacksBridge_invokesConcreteOverloadWithInheritedSettings() throws Exception {
+        NumericFixture relay = (NumericFixture) withEclipseBridge(AnnotatedStringRelay.class, null, null, CharSequence.class);
+        EventBus bus = EventBus.create().register(relay);
+        assertTrue(bus.subscribers("text", StringBuilder.class).isEmpty());
+        bus.post("unqualified").post("text", "accepted");
+        assertEquals(List.of("accepted"), relay.received);
+    }
+
     /** on(Object) calls on(Number), which IntegerRelay bridges to on(Integer). Its annotation must govern the whole chain. */
     @Test
     void register_whenEclipseOmitsRepeatedBridge_usesOnlyOverride() throws Exception {
@@ -867,6 +949,19 @@ public class EventBusClassLoaderTest extends TestBase {
 
         EventBus.create().register(counter).post(1).post("boxed", 2).post("primitive", 3);
 
+        assertEquals(List.of(2, -3), counter.received);
+    }
+
+    public interface InheritedCounter extends Counter {
+    }
+
+    public static class InheritedDefaultCounter extends DefaultCounter implements InheritedCounter {
+    }
+
+    @Test
+    void register_whenBridgeNamesSubinterfaceInheritingDefault_keepsPrimitiveAndBoxedHandlers() throws Exception {
+        NumericFixture counter = (NumericFixture) withEclipseBridge(InheritedDefaultCounter.class, InheritedCounter.class, Integer.class);
+        EventBus.create().register(counter).post(1).post("boxed", 2).post("primitive", 3);
         assertEquals(List.of(2, -3), counter.received);
     }
 
@@ -959,20 +1054,234 @@ public class EventBusClassLoaderTest extends TestBase {
         }
     }
 
+    public static class IndirectBoundService extends OptionalService {
+        public IndirectBoundService() {
+            listener = listener(null);
+        }
+
+        private static <T extends Number & Comparable<T>> Object listener(DisposableEvent optional) {
+            return new NumericFixture() {
+                @Subscribe(intervalMillis = 60_000)
+                public <U extends T> void on(U event) {
+                    received.add(event.compareTo(event));
+                }
+            };
+        }
+    }
+
+    public static class NestedBoundService extends OptionalService {
+        public NestedBoundService() {
+            listener = listener(null);
+        }
+
+        private static <T extends Number & Comparable<T>> Object listener(DisposableEvent optional) {
+            class Factory {
+                Object create() {
+                    return new NumericFixture() {
+                        @Subscribe(intervalMillis = 60_000)
+                        public void on(T event) {
+                            received.add(event.compareTo(event));
+                        }
+                    };
+                }
+            }
+
+            return new Factory().create();
+        }
+    }
+
     /** Erasing the lexical T to Number would accept AtomicInteger and consume the next valid event's interval. */
     @ParameterizedTest
-    @ValueSource(classes = { BoundedMethodService.class, BoundedConstructorService.class })
+    @ValueSource(classes = { BoundedMethodService.class, BoundedConstructorService.class, IndirectBoundService.class, NestedBoundService.class })
     void register_whenMissingEnclosingMemberHidesIntersection_failsBeforeRegistering(Class<? extends OptionalService> service) throws Exception {
         NumericFixture available = (NumericFixture) service.getConstructor().newInstance().listener;
         EventBus.create().register(available).post(new java.util.concurrent.atomic.AtomicInteger(1)).post(2);
         assertEquals(List.of(0), available.received);
 
-        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusClassLoaderTest.class, OptionalService.class, service, available.getClass());
+        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusClassLoaderTest.class, OptionalService.class, service,
+                available.getClass().getEnclosingClass(), available.getClass());
         Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
         Object listener = instance.getClass().getField("listener").get(instance);
         EventBus bus = EventBus.create();
         assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
         assertEquals(0, bus.countOfSubscribers());
+    }
+
+    public static class ListService extends OptionalService {
+        public ListService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(OptionalInterface optional) {
+            return new NumericFixture() {
+                @Subscribe
+                public void on(List<OptionalInterface> event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    public static class NestedListService extends OptionalService {
+        public NestedListService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(OptionalInterface optional) {
+            class Factory {
+                Object create() {
+                    return new NumericFixture() {
+                        @Subscribe
+                        public void on(List<OptionalInterface> event) {
+                            received.add(event);
+                        }
+                    };
+                }
+            }
+
+            return new Factory().create();
+        }
+    }
+
+    public static class CapturedListService extends OptionalService {
+        public CapturedListService() {
+            listener = listener(null);
+        }
+
+        private static <T> Object listener(OptionalInterface optional) {
+            return new NumericFixture() {
+                @Subscribe
+                public void on(List<T> event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    public static class OwnBoundService extends OptionalService {
+        public OwnBoundService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(OptionalInterface optional) {
+            return new NumericFixture() {
+                @Subscribe
+                public <U extends Number & OptionalInterface> void on(U event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    public static class LocalClassBoundService extends OptionalService {
+        public LocalClassBoundService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(OptionalInterface optional) {
+            class Local<U extends Number & OptionalInterface> extends NumericFixture {
+                @Subscribe
+                public void on(U event) {
+                    received.add(event);
+                }
+            }
+
+            return new Local<>();
+        }
+    }
+
+    public static class InnerMethodBoundService extends OptionalService {
+        public InnerMethodBoundService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(OptionalInterface optional) {
+            class Factory {
+                <U extends Number & OptionalInterface> Object create() {
+                    return new NumericFixture() {
+                        @Subscribe
+                        public void on(U event) {
+                            received.add(event);
+                        }
+                    };
+                }
+            }
+
+            return new Factory().create();
+        }
+    }
+
+    /** The enclosing member mentions the same missing type as the handler, but supplies none of the handler's bounds. */
+    @ParameterizedTest
+    @ValueSource(classes = { ListService.class, NestedListService.class, CapturedListService.class, OwnBoundService.class, LocalClassBoundService.class,
+            InnerMethodBoundService.class })
+    void register_whenEnclosingMemberSharesMissingTypeWithHandler_usesErasedParameter(Class<? extends OptionalService> service) throws Exception {
+        List<String> list = List.of("list");
+        Object listener = listenerWithoutOptionalInterface(service, true);
+
+        EventBus.create().register(listener).post("ignored").post(7).post(list);
+
+        Object expected = service.getSimpleName().contains("List") ? list : Integer.valueOf(7);
+        assertEquals(List.of(expected), ((NumericFixture) listener).received);
+    }
+
+    public static class CapturedArrayService extends OptionalService {
+        public CapturedArrayService() {
+            listener = listener(null);
+        }
+
+        private static <T extends Number & Comparable<T>> Object listener(OptionalInterface optional) {
+            return new NumericFixture() {
+                @Subscribe
+                public void on(T[] event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    public static class DependentBoundService extends OptionalService {
+        public DependentBoundService() {
+            listener = listener(null);
+        }
+
+        private static <T extends Number & Comparable<T>> Object listener(OptionalInterface optional) {
+            return new NumericFixture() {
+                @Subscribe
+                public <U extends Number & Comparable<T>> void on(U event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
+    /** T cannot be read, so neither can the Comparable bound that depends on it. */
+    @ParameterizedTest
+    @ValueSource(classes = { CapturedArrayService.class, DependentBoundService.class })
+    void register_whenHandlerBoundDependsOnLostVariable_failsBeforeRegistering(Class<? extends OptionalService> service) throws Exception {
+        Object listener = listenerWithoutOptionalInterface(service, true);
+        EventBus bus = EventBus.create();
+        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    /** Without the class file, List<OptionalInterface> cannot be told apart from a captured type variable. */
+    @Test
+    void register_whenLostVariableCannotBeRuledOut_failsBeforeRegistering() throws Exception {
+        Object listener = listenerWithoutOptionalInterface(ListService.class, false);
+        EventBus bus = EventBus.create();
+        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    private static Object listenerWithoutOptionalInterface(Class<? extends OptionalService> service, boolean exposeBytecode) throws Exception {
+        List<Class<?>> fixtures = new ArrayList<>(List.of(EventBusClassLoaderTest.class, OptionalService.class, service));
+        for (Class<?> type = service.getConstructor().newInstance().listener.getClass(); type != service; type = type.getEnclosingClass()) {
+            fixtures.add(type);
+        }
+        ClassLoader loader = fixtureLoader(OptionalInterface.class, exposeBytecode, fixtures.toArray(Class<?>[]::new));
+        Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
+        return instance.getClass().getField("listener").get(instance);
     }
 
     public static class MarkedHandler extends NumericFixture implements Marker<String> {
@@ -1011,7 +1320,7 @@ public class EventBusClassLoaderTest extends TestBase {
                 definitions.put(fixture.getName(), input.readAllBytes());
             }
         }
-        ClassLoader loader = definingLoader(null, definitions);
+        ClassLoader loader = definingLoader(null, definitions, true);
         assertThrows(java.lang.reflect.MalformedParameterizedTypeException.class, loader.loadClass(MarkedHandler.class.getName())::getGenericInterfaces);
         assertMarkedFixturesRoute(loader);
     }

@@ -65,6 +65,66 @@ public class EventBusConcurrencyTest extends TestBase {
         assertNull(subscriber.lastEvent);
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = { false, true })
+    void unregister_whenRouteDisappears_countAndAllHandlerQueryReflectRemoval(boolean multipleHandlers) throws InterruptedException {
+        Object subscriber = multipleHandlers ? new RegistrationSubscriber() {
+            @Subscribe
+            public void second(String event) {
+            }
+        } : new RegistrationSubscriber();
+        EventBus[] buses = new EventBus[1_000];
+        for (int i = 0; i < buses.length; i++) {
+            EventBus bus = EventBus.create().register(subscriber, "id");
+            buses[i] = bus;
+            assertTrue(bus.hasSubscribers("id", String.class));
+            assertTrue(bus.hasAnySubscribers(String.class));
+        }
+
+        // Once a reader sees the only route disappear, a later query cannot still see the old registration.
+        runConcurrently(() -> {
+            for (EventBus bus : buses) {
+                bus.unregister(subscriber);
+            }
+        }, () -> {
+            for (EventBus bus : buses) {
+                while (bus.hasSubscribers("id", String.class)) {
+                    assertFalse(Thread.currentThread().isInterrupted());
+                    Thread.onSpinWait();
+                }
+                assertEquals(0, bus.countOfSubscribers());
+                assertFalse(bus.hasAnySubscribers(String.class));
+            }
+        });
+    }
+
+    @Test
+    void removeAllStickyEvents_whenUnqualifiedEventsDisappear_namedSnapshotsAreAlsoCleared() throws InterruptedException {
+        EventBus bus = EventBus.create().postSticky("retained").postSticky("status", "retained");
+        for (int i = 0; i < 1_000; i++) {
+            bus.postSticky("channel-" + i, i);
+        }
+
+        // Warm snapshots can be read without taking the registry lock held by the clearing thread.
+        assertEquals(List.of("retained"), bus.stickyEvents(String.class));
+        assertEquals(List.of("retained"), bus.stickyEvents("status", String.class));
+        AtomicBoolean reading = new AtomicBoolean();
+        runConcurrently(() -> {
+            while (!reading.get()) {
+                assertFalse(Thread.currentThread().isInterrupted());
+                Thread.onSpinWait();
+            }
+            assertTrue(bus.removeAllStickyEvents());
+        }, () -> {
+            reading.set(true);
+            while (!bus.stickyEvents(String.class).isEmpty()) {
+                assertFalse(Thread.currentThread().isInterrupted());
+                Thread.onSpinWait();
+            }
+            assertTrue(bus.stickyEvents("status", String.class).isEmpty());
+        });
+    }
+
     @Test
     void register_whenWaitingToUpdateRoutes_keepsQueriesAndPostsConsistent() throws Exception {
         EventBus bus = EventBus.create();
