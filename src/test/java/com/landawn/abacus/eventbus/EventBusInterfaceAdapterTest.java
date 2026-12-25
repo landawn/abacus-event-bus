@@ -11,9 +11,11 @@ import java.lang.invoke.MethodHandle;
 import java.lang.invoke.MethodHandleProxies;
 import java.lang.invoke.MethodHandles;
 import java.lang.invoke.MethodType;
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Named;
@@ -166,6 +168,73 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
         assertEquals(List.of(List.of("accepted")), events);
     }
 
+    @Test
+    void register_whenHiddenGenericLambdaExtendsDifferentPublicGenericMethod_dispatchesOnlyToAnnotatedMethod() {
+        List<Object> events = new ArrayList<>();
+        Consumer<Object> sink = events::add;
+        InternalGenericNumber listener = sink::accept;
+
+        EventBus.create().register(listener).post("ignored").post(42);
+        assertEquals(List.of(42), events);
+    }
+
+    @Test
+    void register_whenHiddenGenericLambdaExtendsSameErasurePublicGenericMethod_dispatchesOnlyToAnnotatedMethod() {
+        List<Object> events = new ArrayList<>();
+        Consumer<Object> sink = events::add;
+        InternalSameErasureGeneric listener = sink::accept;
+
+        EventBus.create().register(listener).post("ignored").post(42);
+        assertEquals(List.of(42), events);
+    }
+
+    @Test
+    void register_whenHiddenLambdaExtendsIncompatiblePublicReturnType_dispatchesOnlyToAnnotatedMethod() {
+        List<Object> events = new ArrayList<>();
+        InternalVoidText listener = events::add;
+
+        EventBus.create().register(listener).post(42).post("ok");
+        assertEquals(List.of("ok"), events);
+    }
+
+    @ParameterizedTest
+    @MethodSource("hiddenDefaultOverrides")
+    void register_whenHiddenDefaultOverridesPublicGenericMethod_invokesPublicSuperinterfaceMethod(Object listener, List<String> events,
+            Method expectedInvocable) throws Exception {
+        EventBus bus = EventBus.create().register(listener);
+        Method resolveAll = EventBus.class.getDeclaredMethod("resolveAllHandlers");
+        resolveAll.setAccessible(true);
+        EventBus.SubIdentifier[] handlers = (EventBus.SubIdentifier[]) resolveAll.invoke(bus);
+        assertEquals(1, handlers.length);
+        assertEquals(expectedInvocable, handlers[0].method);
+
+        bus.post(42).post("ok");
+        assertEquals(List.of("ok"), events);
+    }
+
+    @Test
+    void register_whenHiddenLambdaHasUnrelatedPublicBridgeAndGenericOverload_ignoresUnrelatedCandidates() {
+        List<Object> events = new ArrayList<>();
+        Object listener = (PublicNumberBridge & PublicGenericCharSequence & InternalOnlyStringCallback) events::add;
+
+        EventBus.create().register(listener).post(42).post("ok");
+        assertEquals(List.of("ok"), events);
+    }
+
+    @Test
+    void register_whenUnannotatedPublicSuperinterfaceHasConflictingOverrides_fallsBackToHiddenCallback() throws Throwable {
+        List<Object> events = new ArrayList<>();
+        MethodHandles.Lookup lookup = MethodHandles.lookup();
+        MethodHandle target = lookup.findVirtual(List.class, "add", MethodType.methodType(boolean.class, Object.class));
+        CallSite site = LambdaMetafactory.altMetafactory(lookup, "on", MethodType.methodType(InternalCharSequenceHandler.class, List.class),
+                MethodType.methodType(void.class, CharSequence.class), target, MethodType.methodType(void.class, CharSequence.class),
+                LambdaMetafactory.FLAG_MARKERS, 2, UnannotatedStringSub.class, UnannotatedIntegerSub.class);
+        Object adapter = site.getTarget().invoke(events);
+
+        EventBus.create().register(adapter).post(42).post("ok");
+        assertEquals(List.of("ok"), events);
+    }
+
     public interface TextSubscriber extends Subscriber<String> {
         @Override
         @Subscribe(eventId = "text")
@@ -207,6 +276,109 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
         // This helper has the same erased signature as Subscriber.on but is never inherited.
         static void on(Object event) {
         }
+    }
+
+    public interface PublicGenericCharSequence {
+        default <T extends CharSequence> void on(T event) {
+        }
+    }
+
+    interface InternalGenericNumber extends PublicGenericCharSequence {
+        @Subscribe
+        <T extends Number> void on(T event);
+    }
+
+    public interface PublicStringReturn {
+        default String on(Object event) {
+            return String.valueOf(event);
+        }
+    }
+
+    interface InternalVoidText extends PublicStringReturn {
+        @Subscribe
+        void on(String event);
+    }
+
+    public interface PublicGenericDefault<T> {
+        default void on(T event) {
+            throw new AssertionError("Should be overridden by InternalDefaultOverride");
+        }
+    }
+
+    interface InternalDefaultOverride extends PublicGenericDefault<String> {
+        void record(String event);
+
+        @Override
+        @Subscribe
+        default void on(String event) {
+            record(event);
+        }
+    }
+
+    public interface PublicAbstractBase<T> {
+        void on(T event);
+    }
+
+    interface InternalDefaultSub extends PublicAbstractBase<String> {
+        void record(String event);
+
+        @Override
+        @Subscribe
+        default void on(String event) {
+            record(event);
+        }
+    }
+
+    public interface PublicNumberBridge extends PublicGenericDefault<Number> {
+        @Override
+        default void on(Number event) {
+        }
+    }
+
+    interface InternalOnlyStringCallback {
+        @Subscribe
+        void on(String event);
+    }
+
+    public interface PublicSameErasureGeneric {
+        default <T extends Number> void on(T event) {
+        }
+    }
+
+    interface InternalSameErasureGeneric extends PublicSameErasureGeneric {
+        @Subscribe
+        <T extends Number> void on(T event);
+    }
+
+    public interface PublicUnannotatedBase<T> {
+        void on(T event);
+    }
+
+    interface UnannotatedStringSub extends PublicUnannotatedBase<String> {
+        @Override
+        default void on(String event) {
+        }
+    }
+
+    interface UnannotatedIntegerSub extends PublicUnannotatedBase<Integer> {
+        @Override
+        default void on(Integer event) {
+        }
+    }
+
+    interface InternalCharSequenceHandler {
+        @Subscribe
+        void on(CharSequence event);
+    }
+
+    private static Stream<Arguments> hiddenDefaultOverrides() throws NoSuchMethodException {
+        List<String> defaultEvents = new ArrayList<>();
+        InternalDefaultOverride defaultListener = defaultEvents::add;
+        List<String> abstractEvents = new ArrayList<>();
+        InternalDefaultSub abstractListener = abstractEvents::add;
+        return Stream.of(
+                Arguments.argumentSet("default superinterface", defaultListener, defaultEvents, PublicGenericDefault.class.getMethod("on", Object.class)),
+                Arguments.argumentSet("abstract superinterface", abstractListener, abstractEvents, PublicAbstractBase.class.getMethod("on", Object.class)));
     }
 
     private enum LambdaContract {

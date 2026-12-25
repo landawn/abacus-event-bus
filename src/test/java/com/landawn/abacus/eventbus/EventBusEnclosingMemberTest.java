@@ -1,11 +1,16 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureLoader;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
+import java.io.InputStream;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
@@ -104,6 +109,16 @@ public class EventBusEnclosingMemberTest extends TestBase {
         EventBus.create().register(listener).post("ignored").post(7).post(List.of("list"));
 
         assertEquals(List.of(expected), listener.received);
+    }
+
+    /** When the enclosing member fails on a different missing type, the handler's own List argument falls back to List. */
+    @Test
+    void register_whenEnclosingMemberHasDifferentMissingType_usesErasedParameter() throws Exception {
+        EventRecorder listener = isolatedListener(Set.of(OptionalInterface.class, OptionalElement.class), DifferentMissingEnclosingService.class, false);
+
+        EventBus.create().register(listener).post("ignored").post(7).post(List.of("list"));
+
+        assertEquals(List.of(List.of("list")), listener.received);
     }
 
     @ParameterizedTest
@@ -280,6 +295,21 @@ public class EventBusEnclosingMemberTest extends TestBase {
         }
     }
 
+    public static class DifferentMissingEnclosingService extends OptionalService {
+        public DifferentMissingEnclosingService() {
+            listener = listener(null);
+        }
+
+        private static Object listener(OptionalInterface optional) {
+            return new EventRecorder() {
+                @Subscribe
+                public void on(List<OptionalElement> event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
     public static class NestedListService extends OptionalService {
         public NestedListService() {
             listener = listener(null);
@@ -421,6 +451,45 @@ public class EventBusEnclosingMemberTest extends TestBase {
             fixtures.add(type);
         }
         ClassLoader loader = fixtureLoader(unavailable, exposeBytecode, fixtures.toArray(Class<?>[]::new));
+        Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
+        return (EventRecorder) instance.getClass().getField("listener").get(instance);
+    }
+
+    private static EventRecorder isolatedListener(Set<Class<?>> unavailable, Class<? extends OptionalService> service, boolean exposeBytecode)
+            throws Exception {
+        List<Class<?>> fixtures = new ArrayList<>(List.of(EventBusEnclosingMemberTest.class, OptionalService.class, service));
+        for (Class<?> type = service.getConstructor().newInstance().listener.getClass(); type != service; type = type.getEnclosingClass()) {
+            fixtures.add(type);
+        }
+        Map<String, byte[]> definitions = fixtureDefinitions(fixtures.toArray(Class<?>[]::new));
+        Set<String> hidden = unavailable.stream().map(Class::getName).collect(Collectors.toSet());
+        ClassLoader loader = new ClassLoader(EventBusEnclosingMemberTest.class.getClassLoader()) {
+            @Override
+            public InputStream getResourceAsStream(String resource) {
+                return !exposeBytecode && resource.endsWith(".class") ? null : super.getResourceAsStream(resource);
+            }
+
+            @Override
+            protected Class<?> loadClass(String requested, boolean resolve) throws ClassNotFoundException {
+                if (hidden.contains(requested)) {
+                    throw new ClassNotFoundException(requested);
+                }
+                byte[] bytes = definitions.get(requested);
+                if (bytes == null) {
+                    return super.loadClass(requested, resolve);
+                }
+                synchronized (getClassLoadingLock(requested)) {
+                    Class<?> type = findLoadedClass(requested);
+                    if (type == null) {
+                        type = defineClass(requested, bytes, 0, bytes.length);
+                    }
+                    if (resolve) {
+                        resolveClass(type);
+                    }
+                    return type;
+                }
+            }
+        };
         Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
         return (EventRecorder) instance.getClass().getField("listener").get(instance);
     }

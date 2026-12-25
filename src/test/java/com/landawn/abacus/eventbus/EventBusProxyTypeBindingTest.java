@@ -250,6 +250,32 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
         assertEquals(List.of("first", "second"), events);
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("revisitedRawAncestorContracts")
+    void register_whenTwoRawPathsRevisitSameParameterizedAncestor_deliversOnce(Class<?>[] contracts) {
+        List<Object> events = new ArrayList<>();
+        EventBus bus = EventBus.create().register(recordingProxy(events, contracts));
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(42).post("ok");
+        assertEquals(List.of("ok"), events);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawAndConcreteDegradedWildcardContracts")
+    void register_whenConcretePathConfirmsRawDegradedWildcardAncestor_throwsTypeNotPresent(Class<?>[] contracts) throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalInterface.class, EventBusProxyTypeBindingTest.class, ProxySubscriberFixtures.class, SubscriberFixtures.class,
+                WildcardDegradedBase.class, RawWildcardMid.class, RawWildcardPath.class, ConcreteWildcardPath.class);
+        Class<?>[] isolated = new Class<?>[contracts.length];
+        for (int i = 0; i < contracts.length; i++) {
+            isolated[i] = loader.loadClass(contracts[i].getName());
+        }
+        Object proxy = Proxy.newProxyInstance(loader, isolated, (self, method, args) -> null);
+        EventBus bus = EventBus.create();
+        TypeNotPresentException error = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        assertEquals(OptionalInterface.class.getName(), error.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
     interface TypedSubscriberMid<T> extends Subscriber<T> {
     }
 
@@ -416,6 +442,44 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
         void on(Number event);
     }
 
+    interface SharedRawBase<T> {
+        @Subscribe
+        void on(T event);
+    }
+
+    interface ConcreteSharedRawA extends SharedRawBase<String> {
+    }
+
+    interface ConcreteSharedRawB extends SharedRawBase<String> {
+    }
+
+    interface RawBranchA<X> extends ConcreteSharedRawA {
+    }
+
+    interface RawBranchB<X> extends ConcreteSharedRawB {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawHopA extends RawBranchA {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawHopB extends RawBranchB {
+    }
+
+    public interface WildcardDegradedBase<T> extends Subscriber<T> {
+    }
+
+    public interface RawWildcardMid<T extends OptionalInterface> extends WildcardDegradedBase<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public interface RawWildcardPath extends RawWildcardMid {
+    }
+
+    public interface ConcreteWildcardPath<U extends OptionalInterface> extends WildcardDegradedBase<U> {
+    }
+
     private static Stream<Named<Class<?>[]>> rawAndSpecializedContracts() {
         return Stream.concat(bothOrders(IndirectRawSubscriber.class, StringSubscriber.class), bothOrders(MultiHopRawSub.class, MultiHopStringSub.class));
     }
@@ -500,5 +564,13 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
 
     private static Stream<Named<Class<?>[]>> rawConcreteAndUnboundedContracts() {
         return allOrders(RawTaggedStrings.class, TypedSubscriberMid.class, TextCallback.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> revisitedRawAncestorContracts() {
+        return bothOrders(RawHopA.class, RawHopB.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawAndConcreteDegradedWildcardContracts() {
+        return bothOrders(RawWildcardPath.class, ConcreteWildcardPath.class);
     }
 }

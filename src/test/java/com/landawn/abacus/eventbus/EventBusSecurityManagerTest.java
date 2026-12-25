@@ -25,6 +25,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Tag;
@@ -264,17 +265,32 @@ public class EventBusSecurityManagerTest extends TestBase {
         public static void main(String[] args) throws Exception {
             Class.forName("com.landawn.abacus.util.N"); // initialize the common utility runtime before the security manager
             ThreadGroup main = Thread.currentThread().getThreadGroup();
+            ThreadGroup system = main.getParent();
+            if (system == null) {
+                throw new AssertionError("Expected system thread group above main");
+            }
+            ThreadGroup customTop = new ThreadGroup(system, "custom-top") {
+            };
             AtomicReference<Thread> denyShutdown = new AtomicReference<>();
+            AtomicBoolean denyEnumerateOnly = new AtomicBoolean();
             System.setSecurityManager(new SecurityManager() {
                 @Override
                 public void checkPermission(Permission permission) {
                     if (permission instanceof RuntimePermission && "modifyThreadGroup".equals(permission.getName())) {
-                        throw new SecurityException("expected: the system thread group is guarded");
+                        if (!denyEnumerateOnly.get() || calledFromThreadGroupEnumerate()) {
+                            throw new SecurityException("expected: the system thread group is guarded");
+                        }
                     }
                     if (permission instanceof RuntimePermission && "modifyThread".equals(permission.getName())
                             && denyShutdown.compareAndSet(Thread.currentThread(), null)) {
                         throw new SecurityException("expected: default worker shutdown is denied");
                     }
+                }
+
+                private boolean calledFromThreadGroupEnumerate() {
+                    return StackWalker.getInstance()
+                            .walk(frames -> frames
+                                    .anyMatch(frame -> frame.getClassName().equals("java.lang.ThreadGroup") && frame.getMethodName().equals("enumerate")));
                 }
 
                 @Override
@@ -323,6 +339,36 @@ public class EventBusSecurityManagerTest extends TestBase {
                 hook.run();
                 if (denyShutdown.get() != null) {
                     throw new AssertionError("The hook never attempted to shut down the pool");
+                }
+                // Walk up to the system group from a custom ThreadGroup subclass directly below it while
+                // denying only ThreadGroup.enumerate, so regularChildGroup returns null and topLevelThreadGroup
+                // falls back to top.
+                AtomicReference<ThreadGroup> customFallback = new AtomicReference<>();
+                AtomicReference<Throwable> customFailure = new AtomicReference<>();
+                denyEnumerateOnly.set(true);
+                try {
+                    Thread customThread = new Thread(customTop, () -> {
+                        try {
+                            customFallback.set((ThreadGroup) topLevel.invoke(null));
+                        } catch (Throwable t) {
+                            customFailure.set(t);
+                        }
+                    }, "custom-top-level-probe");
+                    customThread.start();
+                    customThread.join(10000);
+                    if (customThread.isAlive()) {
+                        throw new AssertionError("Custom top-level group probe did not finish");
+                    }
+                } finally {
+                    denyEnumerateOnly.set(false);
+                }
+                if (customFailure.get() != null) {
+                    customFailure.get().printStackTrace();
+                    return;
+                }
+                if (customFallback.get() != customTop) {
+                    System.out.println("Expected fallback to custom top-level group, got " + customFallback.get());
+                    return;
                 }
                 dumpCoverageIfEnabled();
                 System.out.println("EVENTBUS_SECURITY_MANAGER_GROUP_OK");

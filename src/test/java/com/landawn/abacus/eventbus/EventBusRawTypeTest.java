@@ -150,13 +150,16 @@ public class EventBusRawTypeTest extends TestBase {
         assertEquals(List.of(42, "hello"), subscriber.values);
     }
 
-    public static class GenericHandlerBase<T> {
-        final List<String> values = new ArrayList<>();
+    @Test
+    void register_whenRawSubclassOverridesWithEquivalentBound_keepsNumberType() {
+        final RawSameWidthSub handler = new RawSameWidthSub();
+        final EventBus bus = EventBus.create().register(handler);
 
-        @Subscribe
-        public void handle(T event) {
-            values.add("base:" + event);
-        }
+        assertFalse(bus.hasSubscribers(String.class));
+        assertTrue(bus.hasSubscribers(Integer.class));
+        bus.post(1).post(2.5).post("ignored");
+
+        assertEquals(List.of(1, 2.5), handler.received);
     }
 
     @Test
@@ -166,6 +169,52 @@ public class EventBusRawTypeTest extends TestBase {
             assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
             bus.register(listener, "raw").post("raw", "text").post("raw", 5);
             assertEquals(List.of("text", 5), listener.values);
+        }
+    }
+
+    @Test
+    void register_whenConcreteClassReachesNonGenericAndGenericAncestorsThroughTwoRawPaths_deliversOnce() {
+        final ConcreteDualRawListener listener = new ConcreteDualRawListener();
+        final EventBus bus = EventBus.create().register(listener);
+
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(7).post("text").post("dual", "ok");
+
+        assertEquals(List.of("text", "ok"), listener.received);
+    }
+
+    @Test
+    void register_whenRawSubclassOverrideNarrowsWithIntersectionBound_keepsSuperclassBound() throws Exception {
+        Map<String, byte[]> definitions = fixtureDefinitions(EventBusRawTypeTest.class, SameWidthBase.class, RawIntersectionNarrowingSub.class);
+        definitions.put(RawIntersectionNarrowingSub.class.getName(),
+                rewriteFixture(RawIntersectionNarrowingSub.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                        if (name.equals("on") && descriptor.equals("(Ljava/lang/Number;)V")) {
+                            signature = "(TU;)V";
+                        }
+                        return super.visitMethod(access, name, descriptor, signature, exceptions);
+                    }
+                }));
+        EventRecorder handler = (EventRecorder) definingLoader(null, definitions, true).loadClass(RawIntersectionNarrowingSub.class.getName())
+                .getConstructor()
+                .newInstance();
+        final EventBus bus = EventBus.create().register(handler);
+        final AtomicInteger nonComparable = new AtomicInteger(3);
+
+        assertFalse(bus.hasSubscribers(String.class));
+        assertTrue(bus.hasSubscribers(AtomicInteger.class));
+        bus.post(1).post(nonComparable).post("ignored");
+
+        assertEquals(List.of(1, nonComparable), handler.received);
+    }
+
+    public static class GenericHandlerBase<T> {
+        final List<String> values = new ArrayList<>();
+
+        @Subscribe
+        public void handle(T event) {
+            values.add("base:" + event);
         }
     }
 
@@ -180,9 +229,11 @@ public class EventBusRawTypeTest extends TestBase {
     interface RawSubscriber extends Subscriber {
     }
 
+    @SuppressWarnings("unchecked")
     static class RawNumberFirst extends ObjectBase implements RawNumbers, RawSubscriber {
     }
 
+    @SuppressWarnings("unchecked")
     static class RawSubscriberFirst extends ObjectBase implements RawSubscriber, RawNumbers {
     }
 
@@ -311,7 +362,7 @@ public class EventBusRawTypeTest extends TestBase {
     }
 
     // The raw use erases T, but the inherited on(String) still implements Subscriber<String>.
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static final class RawTextSubscriber extends TextBase implements Subscriber<String> {
     }
 
@@ -423,6 +474,76 @@ public class EventBusRawTypeTest extends TestBase {
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawSubWithBase extends ObjectBase implements StringSubInterfaceMid {
+    }
+
+    public static class SameWidthBase<T extends Number> extends EventRecorder {
+        @Subscribe
+        public void on(T event) {
+            received.add("base:" + event);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class RawSameWidthSub extends SameWidthBase {
+        @Override
+        public void on(Number event) {
+            received.add(event);
+        }
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class RawIntersectionNarrowingSub<U extends Number & Comparable<U>> extends SameWidthBase {
+        @Override
+        public void on(Number event) {
+            received.add(event);
+        }
+    }
+
+    public interface NonGenericStringBase {
+        @Subscribe
+        void on(String event);
+    }
+
+    public interface DualGenericBase<T> {
+        List<Object> dualEvents();
+
+        @Subscribe(eventId = "dual")
+        default void handle(T event) {
+            dualEvents().add(event);
+        }
+    }
+
+    public interface ConcreteDualBaseA extends NonGenericStringBase, DualGenericBase<String> {
+    }
+
+    public interface ConcreteDualBaseB extends NonGenericStringBase, DualGenericBase<String> {
+    }
+
+    public interface GenericStringMidA<X> extends ConcreteDualBaseA {
+    }
+
+    public interface GenericStringMidB<Y> extends ConcreteDualBaseB {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public interface RawStringHopA extends GenericStringMidA {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public interface RawStringHopB extends GenericStringMidB {
+    }
+
+    @SuppressWarnings("unchecked")
+    public static class ConcreteDualRawListener extends EventRecorder implements RawStringHopA, RawStringHopB {
+        @Override
+        public void on(String event) {
+            received.add(event);
+        }
+
+        @Override
+        public List<Object> dualEvents() {
+            return received;
+        }
     }
 
     private static Stream<Arguments> namedOverrides() {

@@ -111,6 +111,74 @@ public class BridgeTargetTest extends TestBase {
                 Set.of(ambiguousType, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
     }
 
+    @Test
+    void resolve_whenUnrelatedDefaultsShareDescriptor_narrowsByConsistentInterfaceOwner() throws Exception {
+        Method subDefault = SubDefault.class.getMethod("on", StringBuilder.class);
+        Method siblingDefault = SiblingDefault.class.getMethod("on", StringBuilder.class);
+        List<Method> unrelatedDefaults = List.of(subDefault, siblingDefault);
+
+        // A consistent invokeinterface owner identifies SubDefault among unrelated default methods.
+        Class<?> narrowingType = defineWithResource(Type.getInternalName(NarrowingInterfaceForwarder.class),
+                forwardingBridges(NarrowingInterfaceForwarder.class), true);
+        Method narrowingBridge = narrowingType.getMethod("on", Object.class);
+        assertEquals(new BridgeTarget.Call(subDefault, false),
+                BridgeTarget.resolve(narrowingBridge, unrelatedDefaults, Set.of(narrowingType, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
+
+        // An invokevirtual owner assignable to both unrelated defaults cannot narrow them to a unique target.
+        Class<?> ambiguousOwnerType = defineWithResource(Type.getInternalName(AmbiguousOwnerForwarder.class), forwardingBridges(AmbiguousOwnerForwarder.class),
+                true);
+        Method ambiguousOwnerBridge = ambiguousOwnerType.getMethod("on", Object.class);
+        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(ambiguousOwnerBridge, unrelatedDefaults,
+                Set.of(ambiguousOwnerType, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
+
+        // Divergent interface owners clear observedOwner, leaving unrelated defaults ambiguous.
+        Class<?> divergentType = defineWithResource(Type.getInternalName(DivergentInterfaceForwarder.class),
+                forwardingBridges(DivergentInterfaceForwarder.class), true);
+        Method divergentBridge = divergentType.getMethod("on", Object.class);
+        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(divergentBridge, unrelatedDefaults,
+                Set.of(divergentType, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
+    }
+
+    @Test
+    void resolve_whenBridgeMixesInvokeSpecialAndVirtualDispatch_rejectsAmbiguousTarget() throws Exception {
+        Method subDefault = SubDefault.class.getMethod("on", StringBuilder.class);
+        Method siblingDefault = SiblingDefault.class.getMethod("on", StringBuilder.class);
+        List<Method> unrelatedDefaults = List.of(subDefault, siblingDefault);
+
+        // invokespecial followed by invokeinterface must be rejected as ambiguous.
+        Class<?> specialThenInterface = defineWithResource(Type.getInternalName(SpecialThenInterfaceForwarder.class),
+                forwardingBridges(SpecialThenInterfaceForwarder.class), true);
+        Method specialThenInterfaceBridge = specialThenInterface.getMethod("on", Object.class);
+        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(specialThenInterfaceBridge, unrelatedDefaults,
+                Set.of(specialThenInterface, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
+
+        // invokeinterface followed by invokespecial must be rejected as ambiguous.
+        Class<?> interfaceThenSpecial = defineWithResource(Type.getInternalName(InterfaceThenSpecialForwarder.class),
+                forwardingBridges(InterfaceThenSpecialForwarder.class), true);
+        Method interfaceThenSpecialBridge = interfaceThenSpecial.getMethod("on", Object.class);
+        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(interfaceThenSpecialBridge, unrelatedDefaults,
+                Set.of(interfaceThenSpecial, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
+
+        // Repeated invokespecial calls to the same interface owner remain unambiguous.
+        Class<?> repeatedSpecial = defineWithResource(Type.getInternalName(RepeatedSpecialForwarder.class), forwardingBridges(RepeatedSpecialForwarder.class),
+                true);
+        Method repeatedSpecialBridge = repeatedSpecial.getMethod("on", Object.class);
+        assertEquals(new BridgeTarget.Call(siblingDefault, true), BridgeTarget.resolve(repeatedSpecialBridge, unrelatedDefaults,
+                Set.of(repeatedSpecial, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
+    }
+
+    @Test
+    void resolve_whenClassAndUnrelatedInterfaceShareDescriptor_prefersClassMethod() throws Exception {
+        Class<?> virtualType = defineWithResource(Type.getInternalName(HierarchyForwarder.class), forwardingBridges(HierarchyForwarder.class), true);
+        Method virtualBridge = virtualType.getMethod("on", Object.class);
+        Method siblingDefault = SiblingDefault.class.getMethod("on", StringBuilder.class);
+        Method unrelatedClassOn = UnrelatedClassOn.class.getMethod("on", StringBuilder.class);
+        Set<Class<?>> hierarchy = Set.of(virtualType, BaseDefault.class, SubDefault.class);
+
+        assertEquals(new BridgeTarget.Call(unrelatedClassOn, false), BridgeTarget.resolve(virtualBridge, List.of(siblingDefault, unrelatedClassOn), hierarchy));
+        assertEquals(new BridgeTarget.Call(unrelatedClassOn, false), BridgeTarget.resolve(virtualBridge, List.of(unrelatedClassOn, siblingDefault), hierarchy));
+    }
+
     private enum InvalidResource {
         MISSING, DIFFERENT_CLASS, TRUNCATED
     }
@@ -235,6 +303,103 @@ public class BridgeTargetTest extends TestBase {
             } else {
                 SiblingDefault.super.on(result);
             }
+        }
+    }
+
+    public static class NarrowingInterfaceForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            SubDefault target = this;
+            target.on((StringBuilder) event);
+        }
+    }
+
+    public static class AmbiguousOwnerForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            on((StringBuilder) event);
+        }
+    }
+
+    public static class DivergentInterfaceForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            StringBuilder result = (StringBuilder) event;
+            if (result.isEmpty()) {
+                SubDefault first = this;
+                first.on(result);
+            } else {
+                SiblingDefault second = this;
+                second.on(result);
+            }
+        }
+    }
+
+    public static class SpecialThenInterfaceForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            StringBuilder result = (StringBuilder) event;
+            if (result.isEmpty()) {
+                SiblingDefault.super.on(result);
+            } else {
+                SubDefault target = this;
+                target.on(result);
+            }
+        }
+    }
+
+    public static class InterfaceThenSpecialForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            StringBuilder result = (StringBuilder) event;
+            if (result.isEmpty()) {
+                SubDefault target = this;
+                target.on(result);
+            } else {
+                SiblingDefault.super.on(result);
+            }
+        }
+    }
+
+    public static class RepeatedSpecialForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            StringBuilder result = (StringBuilder) event;
+            if (result.isEmpty()) {
+                SiblingDefault.super.on(result);
+            } else {
+                SiblingDefault.super.on(result);
+            }
+        }
+    }
+
+    public static class UnrelatedClassOn {
+        public void on(StringBuilder event) {
+            event.append("unrelated");
         }
     }
 }

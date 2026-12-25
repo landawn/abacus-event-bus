@@ -118,6 +118,19 @@ public class EventBusMissingBoundTest extends TestBase {
         assertEquals(0, bus.countOfSubscribers());
     }
 
+    /** Lifting a degraded owner wildcard into an array relay still preserves the missing-bound failure. */
+    @ParameterizedTest(name = "{0}, missing {1}")
+    @MethodSource("arrayWildcardHandlers")
+    void register_whenWildcardOwnerArrayRelayHasMissingBound_throwsTypeNotPresent(Class<?> fixture, Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusMissingBoundTest.class, SubscriberFixtures.class, OptionalInterface.class, IntersectionOwner.class,
+                IntersectionOwner.IndirectArray.class, ArrayRelay.class, fixture);
+        Object inherited = loader.loadClass(fixture.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create();
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(inherited, "id"));
+        assertEquals(expectedMissingTypeName(missing), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
     @ParameterizedTest(name = "missing {0}")
     @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
     void register_whenDirectWildcardOwnerLosesBound_keepsWildcardAndDescriptor(Class<?> missing) throws Exception {
@@ -285,11 +298,20 @@ public class EventBusMissingBoundTest extends TestBase {
         }
     }
 
+    public static class ArrayRelay<T> implements Subscriber<T[]> {
+        @Override
+        public void on(T[] event) {
+        }
+    }
+
     public static class IntersectionRelay<T extends Number & OptionalInterface> extends Relay<T> {
     }
 
     public static class IntersectionOwner<T extends Number & OptionalInterface> {
         public class Indirect extends Relay<T> {
+        }
+
+        public class IndirectArray extends ArrayRelay<T> {
         }
 
         public class Direct extends EventRecorder {
@@ -330,6 +352,19 @@ public class EventBusMissingBoundTest extends TestBase {
     public static class UpperWildcardHandler extends IntersectionOwner<? extends Comparable<?>>.Indirect {
         @SuppressWarnings({ "rawtypes", "unchecked" })
         public UpperWildcardHandler() {
+            ((IntersectionOwner) new IntersectionOwner<>()).super();
+        }
+    }
+
+    public static class InheritedArrayWildcardHandler extends IntersectionOwner<?>.IndirectArray {
+        public InheritedArrayWildcardHandler() {
+            new IntersectionOwner<>().super();
+        }
+    }
+
+    public static class UpperArrayWildcardHandler extends IntersectionOwner<? extends Comparable<?>>.IndirectArray {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        public UpperArrayWildcardHandler() {
             ((IntersectionOwner) new IntersectionOwner<>()).super();
         }
     }
@@ -378,6 +413,10 @@ public class EventBusMissingBoundTest extends TestBase {
 
     private static Stream<Arguments> overloadOrders() {
         return missingBounds(NumericFirst.class, TextFirst.class);
+    }
+
+    private static Stream<Arguments> arrayWildcardHandlers() {
+        return missingBounds(InheritedArrayWildcardHandler.class, UpperArrayWildcardHandler.class);
     }
 
     private static Stream<Arguments> missingBounds(Class<?>... fixtures) {

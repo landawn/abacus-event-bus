@@ -10,7 +10,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.InvocationTargetException;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import org.apache.logging.log4j.Level;
 import org.apache.logging.log4j.core.appender.AppenderLoggingException;
@@ -331,6 +336,50 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertThrows(AppenderLoggingException.class, () -> bus.register(new FailingHandler(), "id", mode));
 
             assertEquals(1, logs.size(), "A sticky replay logging failure must not be caught and logged a second time");
+        });
+    }
+
+    @Test
+    void post_whenAsyncWorkerDeliveryLoggingThrows_rethrowsOnWorkerWithoutFailingPoster() {
+        withLogs(Level.ERROR, Level.ERROR, logs -> {
+            ExecutorService worker = Executors.newSingleThreadExecutor(runnable -> {
+                Thread thread = new Thread(runnable, "eventbus-failing-log-worker");
+                thread.setDaemon(true);
+                return thread;
+            });
+            try {
+                CountDownLatch completed = new CountDownLatch(1);
+                AtomicReference<Throwable> workerFailure = new AtomicReference<>();
+                EventBus bus = EventBus.create("async-failing-log", task -> worker.execute(() -> {
+                    try {
+                        task.run();
+                    } catch (Throwable t) {
+                        workerFailure.set(t);
+                    } finally {
+                        completed.countDown();
+                    }
+                }));
+                bus.register(new FailingHandler(), "id", ThreadMode.THREAD_POOL_EXECUTOR);
+
+                assertDoesNotThrow(() -> bus.post("id", "event"));
+                try {
+                    assertTrue(completed.await(5, TimeUnit.SECONDS), "Worker task did not complete");
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw new AssertionError(e);
+                }
+
+                assertTrue(workerFailure.get() instanceof AppenderLoggingException,
+                        "Expected AppenderLoggingException on worker thread, got: " + workerFailure.get());
+                assertEquals(1, logs.size());
+            } finally {
+                worker.shutdownNow();
+                try {
+                    worker.awaitTermination(5, TimeUnit.SECONDS);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
         });
     }
 

@@ -56,6 +56,25 @@ public class EventBusStickyTest extends TestBase {
         eventBus.register(late, "channel");
         assertEquals(1, late.receivedEvents.size());
         assertSame(event, late.receivedEvents.get(0));
+
+        StickyStringSubscriber unqualifiedLive = new StickyStringSubscriber();
+        eventBus.register(unqualifiedLive);
+        String unqualified = new String("unqualified");
+
+        eventBus.postSticky(unqualified).postSticky(unqualified);
+
+        assertEquals(2, unqualifiedLive.receivedEvents.size());
+        assertSame(unqualified, unqualifiedLive.receivedEvents.get(0));
+        assertSame(unqualified, unqualifiedLive.receivedEvents.get(1));
+
+        List<String> unqualifiedRetained = eventBus.stickyEvents(String.class);
+        assertEquals(1, unqualifiedRetained.size());
+        assertSame(unqualified, unqualifiedRetained.get(0));
+
+        StickyStringSubscriber unqualifiedLate = new StickyStringSubscriber();
+        eventBus.register(unqualifiedLate);
+        assertEquals(1, unqualifiedLate.receivedEvents.size());
+        assertSame(unqualified, unqualifiedLate.receivedEvents.get(0));
     }
 
     @Test

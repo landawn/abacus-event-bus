@@ -4,6 +4,7 @@ import static com.landawn.abacus.eventbus.BridgeFixtures.inheritedBridgeCall;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureLoader;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -16,6 +17,9 @@ import java.util.Set;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.eventbus.SubscriberFixtures.DisposableEvent;
@@ -138,6 +142,29 @@ public class EventBusBridgeFallbackTest extends TestBase {
         EventBus bus = EventBus.create();
         TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(erased));
         assertEquals(OptionalElement.class.getName(), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    /** An inherited abstract re-declaration cannot recover a lost superclass type argument when the compiler omits the bridge. */
+    @Test
+    void register_whenSuperclassLosesTypeArgumentAndInheritedMethodIsAbstract_rejectsMissingBridge() throws Exception {
+        Map<String, byte[]> definitions = fixtureDefinitions(EventBusBridgeFallbackTest.class, SubscriberFixtures.class, AbstractGenericParent.class,
+                AbstractGenericMid.class, AbstractBridgeOmittedChild.class);
+        definitions.put(AbstractBridgeOmittedChild.class.getName(),
+                rewriteFixture(AbstractBridgeOmittedChild.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+                    @Override
+                    public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                        boolean genericBridge = (access & Opcodes.ACC_BRIDGE) != 0 && name.equals("handle") && descriptor.equals("(Ljava/lang/Number;)V");
+                        return genericBridge ? null : super.visitMethod(access, name, descriptor, signature, exceptions);
+                    }
+                }));
+        Object listener = definingLoader(OptionalElement.class, definitions, true).loadClass(AbstractBridgeOmittedChild.class.getName())
+                .getConstructor()
+                .newInstance();
+
+        EventBus bus = EventBus.create();
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+        assertTrue(failure.getMessage().contains("No concrete implementation"), failure.getMessage());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -315,6 +342,23 @@ public class EventBusBridgeFallbackTest extends TestBase {
     }
 
     public static class MissingParentArgument extends GenericParent<Integer, OptionalElement> {
+    }
+
+    public abstract static class AbstractGenericParent<T extends Number, M> extends EventRecorder {
+        @Subscribe(eventId = "inherited")
+        public abstract void handle(T event);
+    }
+
+    public abstract static class AbstractGenericMid<T extends Number, M> extends AbstractGenericParent<T, M> {
+        @Override
+        public abstract void handle(T event);
+    }
+
+    public static class AbstractBridgeOmittedChild extends AbstractGenericMid<Integer, OptionalElement> {
+        @Override
+        public void handle(Integer event) {
+            received.add(event);
+        }
     }
 
     public static class RecoveredParentArgument extends GenericParent<Number, OptionalElement> {

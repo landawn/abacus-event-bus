@@ -10,6 +10,7 @@ import static com.landawn.abacus.eventbus.BridgeFixtures.unboxingSubscriber;
 import static com.landawn.abacus.eventbus.BridgeFixtures.withEclipseBridge;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureLoader;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -109,6 +110,28 @@ public class EventBusCompilerBridgeTest extends TestBase {
         assertTrue(bus.subscribers(StringBuilder.class).isEmpty());
         bus.post(new StringBuilder("ignored")).post("accepted");
         assertEquals(List.of("accepted"), relay.received);
+    }
+
+    @Test
+    void register_whenAbstractObjectCallbackHasNoConcreteSpecialization_rejectsStaleImplementation() throws Exception {
+        Object listener = incompleteImplementation(ObjectAbstractListener.class, 0, null);
+        EventBus bus = EventBus.create();
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+        assertTrue(failure.getMessage().contains("No concrete implementation"), failure.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @Test
+    void register_whenMissingBoundGenericSubscriberHasPrimitiveOverload_keepsNumberCallbackAndPrimitiveHandlerSeparate() throws Exception {
+        ClassLoader loader = fixtureLoader(SubscriberFixtures.OptionalInterface.class, EventBusCompilerBridgeTest.class, SubscriberFixtures.class,
+                MissingBoundWithPrimitiveOverload.class);
+        EventRecorder listener = (EventRecorder) loader.loadClass(MissingBoundWithPrimitiveOverload.class.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create().register(listener);
+        assertFalse(bus.hasSubscribers(String.class));
+        assertTrue(bus.hasSubscribers(Number.class));
+        assertTrue(bus.hasSubscribers("primitive", int.class));
+        bus.post("ignored").post(2.5).post("primitive", 7);
+        assertEquals(List.of(2.5, 7), listener.received);
     }
 
     /** Models an older implementation compiled before the interface added its abstract callback. */
@@ -289,6 +312,43 @@ public class EventBusCompilerBridgeTest extends TestBase {
         assertHaveSameElements(List.of("base:3", "override:3"), counter.received);
     }
 
+    /** Both bridge owner and superclass declare on(int); the same primitive type does not make the bridge ambiguous. */
+    @ParameterizedTest(name = "bytecode available: {0}")
+    @ValueSource(booleans = { true, false })
+    void register_whenUnboxingBridgeOverridesInheritedPrimitive_keepsOnlySubclassHandler(boolean exposeBytecode) throws Exception {
+        EventRecorder counter = primitiveSubscriber(OverridingPrimitiveCounter.class, OverridingPrimitiveCounter.class, exposeBytecode);
+        EventBus bus = EventBus.create().register(counter);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(1).post("id", 2);
+        assertEquals(List.of("override:2"), counter.received);
+
+        counter.received.clear();
+        bus.register(counter, "all").post("all", 3).post("all", "ignored");
+        assertEquals(List.of("override:3"), counter.received);
+    }
+
+    /** Without an override in the leaf subclass, virtual and super dispatch reach the same inherited on(int) without reading bytecode. */
+    @Test
+    void register_whenSubclassInheritsUnboxingBridgeWithoutOverridingTarget_usesInheritedTargetWithoutBytecode() throws Exception {
+        EventRecorder counter = primitiveSubscriber(InheritedTargetSub.class, InheritedTargetCounter.class, false);
+        EventBus bus = EventBus.create().register(counter);
+        assertEquals(List.of(counter), bus.subscribers(Integer.class));
+        assertTrue(bus.subscribers(String.class).isEmpty());
+        bus.post(7).post("ignored");
+        assertEquals(List.of("base:7"), counter.received);
+    }
+
+    /** A non-public inherited unboxing target cannot be publicly overridden via Subscriber, so bytecode inspection is skipped. */
+    @Test
+    void register_whenSubclassInheritsUnboxingBridgeToProtectedTarget_usesProtectedTargetWithoutBytecode() throws Exception {
+        EventRecorder counter = primitiveSubscriber(ProtectedTargetSub.class, ProtectedTargetCounter.class, false);
+        EventBus bus = EventBus.create().register(counter);
+        assertEquals(List.of(counter), bus.subscribers(Integer.class));
+        assertTrue(bus.subscribers(String.class).isEmpty());
+        bus.post(7).post("ignored");
+        assertEquals(List.of("protected:7"), counter.received);
+    }
+
     public static class WiderOverloadCounter extends EventRecorder implements Subscriber<Object> {
         public void on(int event) {
             received.add("int:" + event);
@@ -365,6 +425,38 @@ public class EventBusCompilerBridgeTest extends TestBase {
         public void on(int event) {
             received.add("override:" + event);
         }
+    }
+
+    public static class InheritedTargetSub extends InheritedTargetCounter {
+    }
+
+    public static class OverridingPrimitiveCounter extends PrimitiveBase implements Subscriber<Object> {
+        @Override
+        @Subscribe(eventId = "id")
+        public void on(int event) {
+            received.add("override:" + event);
+        }
+
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class ProtectedPrimitiveBase extends EventRecorder {
+        protected void on(int event) {
+            received.add("protected:" + event);
+        }
+    }
+
+    public static class ProtectedTargetCounter extends ProtectedPrimitiveBase implements Subscriber<Object> {
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class ProtectedTargetSub extends ProtectedTargetCounter {
     }
 
     public static class SuperCallCounter extends PrimitiveBase implements Subscriber<Object> {
@@ -553,6 +645,26 @@ public class EventBusCompilerBridgeTest extends TestBase {
         @Subscribe(eventId = "primitive")
         public void on(int event) {
             received.add(-event);
+        }
+    }
+
+    public static class ObjectAbstractListener implements Subscriber<Object> {
+        @Override
+        @Subscribe
+        public void on(Object event) {
+        }
+    }
+
+    public static class MissingBoundWithPrimitiveOverload<T extends Number & SubscriberFixtures.OptionalInterface> extends EventRecorder
+            implements Subscriber<T> {
+        @Override
+        public void on(T event) {
+            received.add(event);
+        }
+
+        @Subscribe(eventId = "primitive")
+        public void on(int event) {
+            received.add(event);
         }
     }
 

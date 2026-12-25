@@ -1,6 +1,7 @@
 package com.landawn.abacus.eventbus;
 
 import static com.landawn.abacus.eventbus.FixtureClassLoader.defineWithResource;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureLoader;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -77,6 +78,47 @@ public class CapturedTypeVariableTest extends TestBase {
         Class<?> listener = defineWithResource(Type.getInternalName(ClassScope.class), actual, withoutMethod);
 
         assertTrue(CapturedTypeVariable.isLostBy(listener.getMethod("on", Number.class)));
+    }
+
+    @Test
+    void isLostBy_whenMethodTypeParameterBoundsCapturedVariableFromUnavailableEnclosingMethod_returnsTrue() throws Exception {
+        Class<?> anonymous = MissingEnclosingMethodScope.make(1, null).getClass();
+        assertFalse(CapturedTypeVariable.isLostBy(anonymous.getMethod("on", Number.class)));
+
+        ClassLoader loader = fixtureLoader(OptionalElement.class, MissingEnclosingMethodScope.class, anonymous);
+        Class<?> reloadedAnonymous = loader.loadClass(anonymous.getName());
+        assertTrue(CapturedTypeVariable.isLostBy(reloadedAnonymous.getMethod("on", Number.class)));
+    }
+
+    @Test
+    void isLostBy_whenMethodTypeParameterHasCyclicDirectBound_terminatesAndReturnsFalse() throws Exception {
+        byte[] bytes = rewriteFixture(CyclicMethodScope.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                String rewritten = name.equals("on") ? "<T:TT;>(TT;)V" : signature;
+                return super.visitMethod(access, name, descriptor, rewritten, exceptions);
+            }
+        });
+        Class<?> listener = defineWithResource(Type.getInternalName(CyclicMethodScope.class), bytes, bytes);
+
+        assertFalse(CapturedTypeVariable.isLostBy(listener.getMethod("on", Number.class)));
+    }
+
+    static class OptionalElement {
+    }
+
+    static class MissingEnclosingMethodScope {
+        static <T extends Number> Object make(T initial, OptionalElement missing) {
+            return new Object() {
+                public <U extends T> void on(U value) {
+                }
+            };
+        }
+    }
+
+    public static class CyclicMethodScope {
+        public <T extends Number> void on(T value) {
+        }
     }
 
     static class ConstructorScope {

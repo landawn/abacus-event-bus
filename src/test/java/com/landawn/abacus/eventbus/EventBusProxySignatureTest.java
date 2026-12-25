@@ -320,6 +320,23 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
         assertEquals(handlersAB[0].method, handlersBA[0].method, "Selected handler Method must not depend on interface array order");
     }
 
+    @Test
+    void register_whenSameInterfaceDeclaresIncomparableOverloadsResolvingToSameType_selectsLexicographicallyFirstErasedType() throws Exception {
+        List<Object> events = new ArrayList<>();
+        Object proxy = recordingProxy(events, BoundSameInterfaceOverloads.class);
+        EventBus bus = EventBus.create().register(proxy);
+
+        Method resolveAll = EventBus.class.getDeclaredMethod("resolveAllHandlers");
+        resolveAll.setAccessible(true);
+        EventBus.SubIdentifier[] handlers = (EventBus.SubIdentifier[]) resolveAll.invoke(bus);
+        assertEquals(1, handlers.length);
+        assertEquals(String.class, handlers[0].parameterType);
+        assertEquals(SameInterfaceEquivalentOverloads.class.getMethod("on", java.io.Serializable.class), handlers[0].method);
+
+        bus.post("ignored").post("same", 123).post("same", "ok");
+        assertEquals(List.of("ok"), events);
+    }
+
     interface ObjectCallback {
         @Subscribe(eventId = "object")
         void on(Object event);
@@ -577,6 +594,20 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
     }
 
     interface SerializableText extends SerializableHandler<String> {
+    }
+
+    public interface SameInterfaceEquivalentOverloads<A extends CharSequence, B extends java.io.Serializable, C extends Comparable<?>> {
+        @Subscribe(eventId = "same")
+        void on(A event);
+
+        @Subscribe(eventId = "same")
+        void on(B event);
+
+        @Subscribe(eventId = "same")
+        void on(C event);
+    }
+
+    public interface BoundSameInterfaceOverloads extends SameInterfaceEquivalentOverloads<String, String, String> {
     }
 
     private static Stream<Arguments> equivalentTextContracts() {

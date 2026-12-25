@@ -149,6 +149,9 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         // whether a later path dropped a constraint or simply created a fresh exception instance.
         assertEquals(degraded, reversed);
         assertEquals(degraded.hashCode(), reversed.hashCode());
+        Map<?, ?> healthyAgain = subscriberBindings(loader, bounded, concrete);
+        assertEquals(healthy, healthyAgain);
+        assertEquals(healthy.hashCode(), healthyAgain.hashCode());
         assertNotEquals(healthy, degraded);
         assertNotEquals(subscriberBindings(loader, concrete, lost), degraded);
 
@@ -161,6 +164,31 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         assertEquals(Object.class, resolve.invoke(null, variable, subscriberBindings(loader, lost)));
         InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> resolve.invoke(null, variable, degraded));
         assertEquals(OptionalElement.class.getName(), assertInstanceOf(TypeNotPresentException.class, failure.getCause()).typeName());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawTargetAndMissingSubOrders")
+    void register_whenRawGenericContractMeetsMissingSubinterface_throwsTypeNotPresent(Class<?>[] order) throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusProxyMissingTypeTest.class, DirectTarget.class, MissingSubTarget.class);
+        Object proxy = Proxy.newProxyInstance(loader, loadContracts(loader, order), (p, m, a) -> null);
+        EventBus bus = EventBus.create();
+
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("degradedMidContractOrders")
+    void register_whenMultipleDegradedMidContractsMeet_throwsTypeNotPresentInAnyOrder(Class<?>[] order) throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusProxyMissingTypeTest.class, SubscriberFixtures.class, MidSubscriber.class,
+                MissingWildcardMidContract.class, MissingBoundMidContract.class, SecondMissingBoundMidContract.class);
+        Object proxy = Proxy.newProxyInstance(loader, loadContracts(loader, order), (p, m, a) -> null);
+        EventBus bus = EventBus.create();
+
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     public interface ProxySubscriberWithMissingSibling extends Subscriber<String>, UnrelatedGeneric<OptionalElement> {
@@ -192,6 +220,23 @@ public class EventBusProxyMissingTypeTest extends TestBase {
     }
 
     interface TwoParamMissingMarker extends TwoParamHandler<String, OptionalElement> {
+    }
+
+    public interface DirectTarget<T> {
+        @Subscribe
+        void on(T event);
+    }
+
+    public interface MissingSubTarget extends DirectTarget<OptionalElement> {
+    }
+
+    public interface MissingWildcardMidContract extends MidSubscriber<OptionalElement> {
+    }
+
+    public interface MissingBoundMidContract<T extends OptionalElement> extends MidSubscriber<T> {
+    }
+
+    public interface SecondMissingBoundMidContract<U extends OptionalElement> extends MidSubscriber<U> {
     }
 
     private static ClassLoader proxyLoader() throws Exception {
@@ -241,5 +286,14 @@ public class EventBusProxyMissingTypeTest extends TestBase {
 
     private static Stream<Named<Class<?>[]>> missingMarkerOrders() {
         return bothOrders(TwoParamInt.class, TwoParamMissingMarker.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawTargetAndMissingSubOrders() {
+        return bothOrders(DirectTarget.class, MissingSubTarget.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> degradedMidContractOrders() {
+        return Stream.concat(bothOrders(MissingWildcardMidContract.class, MissingBoundMidContract.class),
+                bothOrders(MissingBoundMidContract.class, SecondMissingBoundMidContract.class));
     }
 }

@@ -298,6 +298,27 @@ public class EventBusDispatchTest extends TestBase {
         assertEquals(List.of("accepted", "retry"), subscriber.received);
     }
 
+    @Test
+    void dispatch_whenDeduplicatingEqualityThrows_propagatesExceptionDirectly() throws Exception {
+        final EventBus bus = EventBus.create("direct-dispatch-equality-failure", Runnable::run);
+        final AsyncSubscribers.Deduplicating subscriber = new AsyncSubscribers.Deduplicating();
+        final EventBus.SubIdentifier identifier = asyncIdentifier(subscriber);
+        bus.dispatch(identifier, "first");
+
+        final IllegalStateException expected = new IllegalStateException("equals boom");
+        final Object failing = new Object() {
+            @Override
+            public boolean equals(Object other) {
+                throw expected;
+            }
+        };
+
+        IllegalStateException thrown = assertThrows(IllegalStateException.class, () -> bus.dispatch(identifier, failing));
+
+        assertSame(expected, thrown);
+        assertEquals(List.of("first"), subscriber.received);
+    }
+
     public static class UnfilteredHandler {
         final List<String> received = Collections.synchronizedList(new ArrayList<>());
 
