@@ -164,7 +164,7 @@ public class EventBusGenericTypeTest extends TestBase {
 
     @Test
     void register_whenOwnerWildcardDependsOnIntersection_preservesAllBoundsAndSeparateCallback() {
-        DependentWildcardListener listener = new DependentWildcardListener(new DependentOwner<Integer, Integer>());
+        DependentWildcardListener listener = new DependentWildcardListener(new DependentOwner<>());
         EventBus bus = EventBus.create().register(listener);
         // AtomicInteger is a Number but lacks Comparable. The dependent A must retain both bounds of B.
         bus.post("numeric", new AtomicInteger(1)).post("numeric", 2).post("text").post(3);
