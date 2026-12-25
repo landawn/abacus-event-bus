@@ -49,23 +49,14 @@ public class EventBusCompilerBridgeTest extends TestBase {
         ClassLoader loader = definingLoader(null, definitions, true);
         EventRecorder listener = (EventRecorder) loader.loadClass(fixture.getName()).getConstructor().newInstance();
         EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+        assertTrue(error.getMessage().contains("requires a non-empty event ID"), error.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
         bus.register(listener, "id").post("ignored").post("id", 7).post("id", "accepted");
         assertEquals(List.of(7, "accepted"), listener.received);
     }
 
     // Missing bridges and abstract methods
-
-    /** Models an older implementation compiled before the interface added its abstract callback. */
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("incompleteImplementations")
-    void register_whenAbstractCallbackHasNoConcreteSpecialization_rejectsStaleImplementation(String kind, int flags, String descriptor) throws Exception {
-        Object listener = incompleteImplementation(IncompleteListener.class, flags, descriptor);
-        EventBus bus = EventBus.create();
-        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
-        assertTrue(failure.getMessage().contains("No concrete implementation"), kind + " " + failure);
-        assertEquals(0, bus.countOfSubscribers());
-    }
 
     @Test
     void register_whenAnnotatedAbstractHandlerLacksBridge_invokesConcreteOverloadWithInheritedSettings() throws Exception {
@@ -79,7 +70,9 @@ public class EventBusCompilerBridgeTest extends TestBase {
     @Test
     void register_whenUnannotatedBridgeEndsAtAbstractMethod_usesConcreteOverload() throws Exception {
         EventRecorder relay = (EventRecorder) withEclipseBridge(StringRelay.class, null, null, CharSequence.class);
-        EventBus.create().register(relay).post(new StringBuilder("ignored")).post("accepted");
+        EventBus bus = EventBus.create().register(relay);
+        assertTrue(bus.subscribers(StringBuilder.class).isEmpty());
+        bus.post(new StringBuilder("ignored")).post("accepted");
         assertEquals(List.of("accepted"), relay.received);
     }
 
@@ -91,6 +84,17 @@ public class EventBusCompilerBridgeTest extends TestBase {
         assertTrue(bus.subscribers(String.class).isEmpty());
         bus.post("ignored").post("text", "accepted").register(handler, "all").post("all", "once");
         assertEquals(List.of("accepted", "once"), handler.events);
+    }
+
+    /** Models an older implementation compiled before the interface added its abstract callback. */
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("incompleteImplementations")
+    void register_whenAbstractCallbackHasNoConcreteSpecialization_rejectsStaleImplementation(String kind, int flags, String descriptor) throws Exception {
+        Object listener = incompleteImplementation(IncompleteListener.class, flags, descriptor);
+        EventBus bus = EventBus.create();
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+        assertTrue(failure.getMessage().contains("No concrete implementation"), kind + " " + failure);
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     // Chained bridges
@@ -179,7 +183,10 @@ public class EventBusCompilerBridgeTest extends TestBase {
         bus.post(7).post(7L).post("ignored");
 
         assertEquals(1, listener.getClass().getField("calls").getInt(listener));
+        assertEquals(List.of(listener), bus.subscribers(int.class));
+        assertEquals(List.of(listener), bus.subscribers(Integer.class));
         assertTrue(bus.subscribers(Long.class).isEmpty());
+        assertTrue(bus.subscribers(String.class).isEmpty());
     }
 
     @ParameterizedTest(name = "{0}, overload {1}")
@@ -199,7 +206,8 @@ public class EventBusCompilerBridgeTest extends TestBase {
     void register_whenAmbiguousBridgeCannotBeRead_failsBeforeRegisteringEitherOverload() throws Exception {
         Object listener = overloadedSubscriber(UNBOXING_SUBSCRIBER, "(Ljava/lang/Integer;)V", false);
         EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(listener, "id"));
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(listener, "id"));
+        assertTrue(error.getMessage().contains("Cannot identify the overload"), error.getMessage());
         assertEquals(0, bus.countOfSubscribers());
     }
 

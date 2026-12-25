@@ -4,6 +4,8 @@ import static com.landawn.abacus.eventbus.EventBusJvmProbe.assertProbeSucceeds;
 import static com.landawn.abacus.eventbus.EventBusJvmProbe.dumpCoverageIfEnabled;
 import static com.landawn.abacus.eventbus.EventBusJvmProbe.findShutdownHook;
 
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Method;
 import java.nio.file.Path;
@@ -370,7 +372,7 @@ public class EventBusShutdownHookTest extends TestBase {
                 // Calling the factory initializes DefaultExecutor and installs its hook.
                 // Leave the worker unstarted so the test isolates the hook's class-loader lifetime.
                 try {
-                    java.lang.reflect.Method factory = EventBus.class.getDeclaredMethod("newDefaultWorker", Runnable.class);
+                    Method factory = EventBus.class.getDeclaredMethod("newDefaultWorker", Runnable.class);
                     factory.setAccessible(true);
                     factory.invoke(null, (Runnable) () -> {
                     });
@@ -396,8 +398,8 @@ public class EventBusShutdownHookTest extends TestBase {
             super(parent);
         }
 
-        Class<?> defineFromClassPath(Class<?> type) throws java.io.IOException {
-            try (java.io.InputStream in = type.getResourceAsStream(type.getName().substring(type.getPackageName().length() + 1) + ".class")) {
+        Class<?> defineFromClassPath(Class<?> type) throws IOException {
+            try (InputStream in = type.getResourceAsStream(type.getName().substring(type.getPackageName().length() + 1) + ".class")) {
                 byte[] bytes = in.readAllBytes();
                 return defineClass(type.getName(), bytes, 0, bytes.length);
             }

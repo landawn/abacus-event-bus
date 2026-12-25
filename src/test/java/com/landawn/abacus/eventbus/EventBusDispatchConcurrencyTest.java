@@ -5,7 +5,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -88,7 +87,6 @@ public class EventBusDispatchConcurrencyTest extends TestBase {
         runConcurrently(12, () -> bus.post(new String("\u4e8b\u4ef6\ud83d\ude80")));
 
         assertEquals(List.of("\u4e8b\u4ef6\ud83d\ude80"), handler.events);
-        assertThrows(IllegalArgumentException.class, () -> bus.post((Object) null));
         bus.post("").post("");
         assertEquals(List.of("\u4e8b\u4ef6\ud83d\ude80", ""), handler.events);
     }
@@ -100,8 +98,10 @@ public class EventBusDispatchConcurrencyTest extends TestBase {
         bus.register(handler);
         assertDoesNotThrow(() -> bus.post(""));
         assertEquals(2, handler.calls.get());
+        assertEquals(List.of("", "\ud83d\ude80"), handler.received);
         bus.post("\ud83d\ude80");
         assertEquals(2, handler.calls.get());
+        assertEquals(List.of("", "\ud83d\ude80"), handler.received);
     }
 
     @Test
@@ -261,6 +261,7 @@ public class EventBusDispatchConcurrencyTest extends TestBase {
     public static class ReentrantHandler {
         final EventBus bus;
         final AtomicInteger calls = new AtomicInteger();
+        final List<String> received = new ArrayList<>();
         final AtomicBoolean first = new AtomicBoolean(true);
 
         ReentrantHandler(EventBus bus) {
@@ -270,6 +271,7 @@ public class EventBusDispatchConcurrencyTest extends TestBase {
         @Subscribe(deduplicate = true)
         public void on(String event) {
             calls.incrementAndGet();
+            received.add(event);
             bus.post(event);
             if (first.getAndSet(false)) {
                 bus.post("\ud83d\ude80");

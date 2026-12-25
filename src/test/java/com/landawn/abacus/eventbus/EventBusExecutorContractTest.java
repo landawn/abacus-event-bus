@@ -102,6 +102,13 @@ public class EventBusExecutorContractTest extends TestBase {
         }
     }
 
+    @Test
+    void isSupportedThreadMode_whenGivenKnownOrNullMode_matchesSupportedModes() {
+        assertTrue(EventBus.isSupportedThreadMode(ThreadMode.DEFAULT));
+        assertTrue(EventBus.isSupportedThreadMode(ThreadMode.THREAD_POOL_EXECUTOR));
+        assertFalse(EventBus.isSupportedThreadMode(null));
+    }
+
     @ParameterizedTest
     @NullSource
     @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
@@ -113,8 +120,6 @@ public class EventBusExecutorContractTest extends TestBase {
 
         bus.post("payload");
 
-        assertTrue(override == null || EventBus.isSupportedThreadMode(override));
-        assertFalse(EventBus.isSupportedThreadMode(null));
         if (override == ThreadMode.DEFAULT) {
             assertTrue(queued.isEmpty());
         } else {
@@ -130,13 +135,9 @@ public class EventBusExecutorContractTest extends TestBase {
         final EventBus bus = EventBus.create("direct-contract", Runnable::run);
         final Listener listener = new Listener();
         bus.register(listener);
-        try {
-            bus.post("你好🙂");
-            assertSame(Thread.currentThread(), listener.thread);
-            assertEquals("你好🙂", listener.value);
-        } finally {
-            bus.unregister(listener);
-        }
+        bus.post("你好🙂");
+        assertSame(Thread.currentThread(), listener.thread);
+        assertEquals("你好🙂", listener.value);
     }
 
     @ParameterizedTest(name = "lambdaSubscriber={0}")
@@ -151,12 +152,10 @@ public class EventBusExecutorContractTest extends TestBase {
             callbackThread.set(Thread.currentThread());
             delivered.countDown();
         };
-        Object subscriber;
         if (lambdaSubscriber) {
-            subscriber = callback;
             bus.register(callback, "worker", ThreadMode.THREAD_POOL_EXECUTOR);
         } else {
-            subscriber = new Object() {
+            Object subscriber = new Object() {
                 @Subscribe(threadMode = ThreadMode.THREAD_POOL_EXECUTOR)
                 public void onEvent(String event) {
                     callback.on(event);
@@ -173,7 +172,6 @@ public class EventBusExecutorContractTest extends TestBase {
         assertTrue(worker.isDaemon(), "Default executor worker must be a daemon: " + worker.getName());
         assertEquals(Thread.NORM_PRIORITY, worker.getPriority());
         assertEquals("daemon-check \u03bb", received.get());
-        bus.unregister(subscriber);
     }
 
     @Test
@@ -203,7 +201,7 @@ public class EventBusExecutorContractTest extends TestBase {
             assertTrue(latch.await(5, TimeUnit.SECONDS));
             assertTrue(asyncThread.get().isDaemon());
             // Regression guard: DEFAULT mode is unaffected by the executor change.
-            assertEquals(Thread.currentThread(), syncThread.get());
+            assertSame(Thread.currentThread(), syncThread.get());
         } finally {
             bus.unregister(subscriber);
         }

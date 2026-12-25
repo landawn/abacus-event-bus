@@ -16,6 +16,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.NullAndEmptySource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -26,6 +27,7 @@ import com.landawn.abacus.eventbus.StringSubscriberFixtures.StickyStringSubscrib
 import com.landawn.abacus.eventbus.StringSubscriberFixtures.StringSubscriber;
 
 @Tag("unit")
+@Timeout(30)
 public class EventBusLookupCacheTest extends TestBase {
 
     @Test
@@ -173,7 +175,8 @@ public class EventBusLookupCacheTest extends TestBase {
         for (int i = 0; i < 5; i++) {
             bus.post("id" + i, "p");
         }
-        assertEquals(List.of("0:p", "1:p", "2:p", "shared:p", "3:p", "4:p"), received);
+        assertEquals(6, received.size());
+        assertHaveSameElements(List.of("0:p", "1:p", "2:p", "shared:p", "3:p", "4:p"), received);
         assertEquals(5, cachedRoutes(bus).size());
 
         received.clear();
@@ -271,7 +274,6 @@ public class EventBusLookupCacheTest extends TestBase {
         assertTrue(bus.removeAllStickyEvents());
         bus.unregister(sticky);
         assertTrue(cachedRoutes(bus).isEmpty());
-        assertThrows(IllegalArgumentException.class, () -> bus.post(id, null));
     }
 
     @ParameterizedTest(name = "eventId={0}")

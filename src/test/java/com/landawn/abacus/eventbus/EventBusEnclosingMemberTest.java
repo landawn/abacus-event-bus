@@ -18,6 +18,7 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.eventbus.SubscriberFixtures.DisposableEvent;
 import com.landawn.abacus.eventbus.SubscriberFixtures.EventRecorder;
+import com.landawn.abacus.eventbus.SubscriberFixtures.OptionalElement;
 import com.landawn.abacus.eventbus.SubscriberFixtures.OptionalInterface;
 
 /** Registers local, anonymous and member listeners when their enclosing metadata is incomplete. */
@@ -32,7 +33,7 @@ public class EventBusEnclosingMemberTest extends TestBase {
         Class<?> local = (inConstructor ? new Factory().listener : Factory.create()).getClass();
         ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusEnclosingMemberTest.class, Factory.class, local);
         Class<?> factory = loader.loadClass(Factory.class.getName());
-        Collector listener = (Collector) (inConstructor ? factory.getField("listener").get(factory.getConstructor().newInstance())
+        EventRecorder listener = (EventRecorder) (inConstructor ? factory.getField("listener").get(factory.getConstructor().newInstance())
                 : factory.getMethod("create").invoke(null));
 
         EventBus.create().register(listener).post(1).post(List.of(2));
@@ -44,7 +45,7 @@ public class EventBusEnclosingMemberTest extends TestBase {
     void register_whenMemberClassAndOwnerUseDifferentLoaders_keepsBothListHandlers() throws Exception {
         // The owner still exists, but its InnerClasses entry refers to the parent loader's copy.
         ClassLoader loader = fixtureLoader(OptionalElement.class, Member.class, Child.class);
-        Collector listener = (Collector) loader.loadClass(Child.class.getName()).getConstructor(EventBusEnclosingMemberTest.class).newInstance(this);
+        EventRecorder listener = (EventRecorder) loader.loadClass(Child.class.getName()).getConstructor(EventBusEnclosingMemberTest.class).newInstance(this);
 
         EventBus.create().register(listener).post("first", 1).post("second", 2).post("first", List.of("a")).post("second", List.of("b"));
 
@@ -54,7 +55,9 @@ public class EventBusEnclosingMemberTest extends TestBase {
     @Test
     void register_whenDetachedGenericSuperclassLosesItsArgument_keepsIndependentHandler() throws Exception {
         ClassLoader loader = fixtureLoader(OptionalElement.class, GenericMember.class, Specialized.class);
-        Collector listener = (Collector) loader.loadClass(Specialized.class.getName()).getConstructor(EventBusEnclosingMemberTest.class).newInstance(this);
+        EventRecorder listener = (EventRecorder) loader.loadClass(Specialized.class.getName())
+                .getConstructor(EventBusEnclosingMemberTest.class)
+                .newInstance(this);
 
         EventBus.create().register(listener).post(1).post("text");
 
@@ -67,9 +70,7 @@ public class EventBusEnclosingMemberTest extends TestBase {
     @ParameterizedTest(name = "{0}")
     @ValueSource(classes = { ConstructorService.class, MethodService.class })
     void register_whenEnclosingMemberMentionsMissingClass_deliversToIndependentStringHandler(Class<? extends OptionalService> service) throws Exception {
-        Class<?> listenerType = service.getConstructor().newInstance().listener.getClass();
-        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusEnclosingMemberTest.class, OptionalService.class, service, listenerType);
-        EventRecorder listener = loadListener(loader, service);
+        EventRecorder listener = isolatedListener(DisposableEvent.class, service, true);
 
         EventBus.create().register(listener).post("accepted").post(1);
 
@@ -84,11 +85,10 @@ public class EventBusEnclosingMemberTest extends TestBase {
         EventBus.create().register(available).post(new java.util.concurrent.atomic.AtomicInteger(1)).post(2);
         assertEquals(List.of(0), available.received);
 
-        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusEnclosingMemberTest.class, OptionalService.class, service,
-                available.getClass().getEnclosingClass(), available.getClass());
-        EventRecorder listener = loadListener(loader, service);
+        EventRecorder listener = isolatedListener(DisposableEvent.class, service, true);
         EventBus bus = EventBus.create();
-        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(DisposableEvent.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -99,7 +99,7 @@ public class EventBusEnclosingMemberTest extends TestBase {
     @MethodSource("erasedParameters")
     void register_whenEnclosingMemberSharesMissingTypeWithHandler_usesErasedParameter(Class<? extends OptionalService> service, Object expected)
             throws Exception {
-        EventRecorder listener = listenerWithoutOptionalInterface(service, true);
+        EventRecorder listener = isolatedListener(OptionalInterface.class, service, true);
 
         EventBus.create().register(listener).post("ignored").post(7).post(List.of("list"));
 
@@ -109,25 +109,19 @@ public class EventBusEnclosingMemberTest extends TestBase {
     @ParameterizedTest
     @MethodSource("unrecoverableParameters")
     void register_whenCapturedBoundCannotBeRuledOut_failsBeforeRegistering(Class<? extends OptionalService> service, boolean exposeBytecode) throws Exception {
-        EventRecorder listener = listenerWithoutOptionalInterface(service, exposeBytecode);
+        EventRecorder listener = isolatedListener(OptionalInterface.class, service, exposeBytecode);
         EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(OptionalInterface.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
-    public static class OptionalElement {
-    }
-
-    public static class Collector {
-        public final List<Object> received = new ArrayList<>();
-    }
-
     public static class Factory {
-        public final Collector listener;
+        public final EventRecorder listener;
 
         public Factory() {
-            listener = new Collector() {
+            listener = new EventRecorder() {
                 @Subscribe
                 public void on(List<OptionalElement> event) {
                     received.add(event);
@@ -135,8 +129,8 @@ public class EventBusEnclosingMemberTest extends TestBase {
             };
         }
 
-        public static Collector create() {
-            return new Collector() {
+        public static EventRecorder create() {
+            return new EventRecorder() {
                 @Subscribe
                 public void on(List<OptionalElement> event) {
                     received.add(event);
@@ -145,7 +139,7 @@ public class EventBusEnclosingMemberTest extends TestBase {
         }
     }
 
-    public class Member extends Collector {
+    public class Member extends EventRecorder {
         @Subscribe(eventId = "first")
         public void first(List<OptionalElement> event) {
             received.add(event);
@@ -160,7 +154,7 @@ public class EventBusEnclosingMemberTest extends TestBase {
     public class Child extends Member {
     }
 
-    public class GenericMember<T> extends Collector {
+    public class GenericMember<T> extends EventRecorder {
         @Subscribe
         public void on(String event) {
             received.add(event);
@@ -405,16 +399,12 @@ public class EventBusEnclosingMemberTest extends TestBase {
         }
     }
 
-    private static EventRecorder listenerWithoutOptionalInterface(Class<? extends OptionalService> service, boolean exposeBytecode) throws Exception {
+    private static EventRecorder isolatedListener(Class<?> unavailable, Class<? extends OptionalService> service, boolean exposeBytecode) throws Exception {
         List<Class<?>> fixtures = new ArrayList<>(List.of(EventBusEnclosingMemberTest.class, OptionalService.class, service));
         for (Class<?> type = service.getConstructor().newInstance().listener.getClass(); type != service; type = type.getEnclosingClass()) {
             fixtures.add(type);
         }
-        ClassLoader loader = fixtureLoader(OptionalInterface.class, exposeBytecode, fixtures.toArray(Class<?>[]::new));
-        return loadListener(loader, service);
-    }
-
-    private static EventRecorder loadListener(ClassLoader loader, Class<?> service) throws Exception {
+        ClassLoader loader = fixtureLoader(unavailable, exposeBytecode, fixtures.toArray(Class<?>[]::new));
         Object instance = loader.loadClass(service.getName()).getConstructor().newInstance();
         return (EventRecorder) instance.getClass().getField("listener").get(instance);
     }

@@ -69,7 +69,12 @@ public abstract class ProxySubscriberFixtures extends TestBase {
     Object recordingProxy(List<Object> events, Class<?>... contracts) {
         return Proxy.newProxyInstance(getClass().getClassLoader(), contracts, (listener, method, args) -> {
             if (method.getDeclaringClass() == Object.class) {
-                return method.invoke(this, args);
+                return switch (method.getName()) {
+                    case "equals" -> listener == args[0];
+                    case "hashCode" -> System.identityHashCode(listener);
+                    case "toString" -> "RecordingProxy@" + Integer.toHexString(System.identityHashCode(listener));
+                    default -> method.invoke(this, args);
+                };
             }
             events.add(args[0]);
             return null;

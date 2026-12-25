@@ -1,6 +1,5 @@
 package com.landawn.abacus.eventbus;
 
-import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -11,25 +10,20 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.ref.Reference;
 import java.lang.reflect.Method;
 import java.util.Arrays;
-import java.util.concurrent.FutureTask;
-import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.ResourceLock;
 
 import com.landawn.abacus.TestBase;
 
 /** Thread group selection shared by the default executor and shutdown hooks. */
 @Tag("unit")
 @Timeout(15)
-@ResourceLock("eventbus-shutdown-hooks")
-class EventBusThreadGroupTest extends TestBase {
+public class EventBusThreadGroupTest extends TestBase {
 
     @Test
-    @Timeout(90)
     void topLevelThreadGroup_whenCallerIsInSystemOrNestedGroup_returnsMainGroup() throws Exception {
         Method topLevel = topLevelThreadGroupMethod();
         ThreadGroup fromTestThread = (ThreadGroup) topLevel.invoke(null);
@@ -49,32 +43,26 @@ class EventBusThreadGroupTest extends TestBase {
     }
 
     @Test
-    @Timeout(30)
-    @ResourceLock("eventbus-logger")
     void topLevelThreadGroup_whenCalledFromVirtualThread_skipsVirtualThreadGroup() throws Exception {
         Method topLevelThreadGroup = topLevelThreadGroupMethod();
         Object fromPlatformThread = topLevelThreadGroup.invoke(null);
         ThreadGroup fromVirtualThread = resolveFrom(Thread.ofVirtual(), topLevelThreadGroup);
 
-        assertEquals(fromPlatformThread, fromVirtualThread);
+        assertSame(fromPlatformThread, fromVirtualThread);
     }
 
     @Test
-    @Timeout(30)
-    @ResourceLock("eventbus-logger")
     void topLevelThreadGroup_whenPlatformThreadIsInVirtualThreadGroup_skipsVirtualThreadGroup() throws Exception {
         Method topLevelThreadGroup = topLevelThreadGroupMethod();
         Object fromPlatformThread = topLevelThreadGroup.invoke(null);
-        AtomicReference<ThreadGroup> virtualThreadGroup = new AtomicReference<>();
-        Thread virtual = Thread.ofVirtual().start(() -> virtualThreadGroup.set(Thread.currentThread().getThreadGroup()));
-        virtual.join(5000);
-        assertFalse(virtual.isAlive());
-        assertNotNull(virtualThreadGroup.get());
+        ThreadGroup virtualThreadGroup = Thread.ofVirtual().unstarted(() -> {
+        }).getThreadGroup();
+        assertNotNull(virtualThreadGroup);
 
         // A platform thread created by a virtual thread, e.g. by Executors.defaultThreadFactory(), joins this group.
-        ThreadGroup fromVirtualGroupMember = resolveFrom(Thread.ofPlatform().group(virtualThreadGroup.get()).daemon(), topLevelThreadGroup);
+        ThreadGroup fromVirtualGroupMember = resolveFrom(Thread.ofPlatform().group(virtualThreadGroup).daemon(), topLevelThreadGroup);
 
-        assertEquals(fromPlatformThread, fromVirtualGroupMember);
+        assertSame(fromPlatformThread, fromVirtualGroupMember);
     }
 
     @Test
@@ -192,9 +180,7 @@ class EventBusThreadGroupTest extends TestBase {
 
     private static void assertUsesMainGroup(ThreadGroup postingGroup) throws Exception {
         Method topLevel = topLevelThreadGroupMethod();
-        FutureTask<ThreadGroup> lookup = new FutureTask<>(() -> (ThreadGroup) topLevel.invoke(null));
-        Thread.ofPlatform().group(postingGroup).daemon().start(lookup);
-        assertSame(topLevel.invoke(null), lookup.get(5, TimeUnit.SECONDS));
+        assertSame(topLevel.invoke(null), resolveFrom(Thread.ofPlatform().group(postingGroup).daemon(), topLevel));
     }
 
     private static ThreadGroup regularChildGroup(ThreadGroup root) throws ReflectiveOperationException {

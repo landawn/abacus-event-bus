@@ -46,7 +46,15 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertDoesNotThrow(() -> bus.register(healthy, "id"));
             assertEquals(1, healthy.events.size());
             assertSame(event, healthy.events.get(0));
-            assertTrue(logs.stream().anyMatch(log -> log.getMessage().getFormattedMessage().startsWith("Failed to post sticky event:")));
+            assertEquals(2, logs.size());
+            assertTrue(logs.stream()
+                    .anyMatch(log -> log.getMessage().getFormattedMessage().startsWith("Failed to post sticky event:")
+                            && log.getMessage().getFormattedMessage().contains(ThrowingText.class.getName() + "@")
+                            && log.getThrown() instanceof RejectedExecutionException));
+            assertTrue(logs.stream()
+                    .anyMatch(log -> log.getMessage().getFormattedMessage().contains(ThrowingText.class.getName() + "@")
+                            && log.getMessage().getFormattedMessage().contains(BrokenHandlerText.class.getName() + "@")
+                            && log.getThrown() instanceof IllegalArgumentException));
         });
     }
 
@@ -90,6 +98,23 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertEquals(1, healthy.events.size());
             assertSame(event, healthy.events.get(0));
             assertTrue(logs.stream().anyMatch(log -> log.getThrown() instanceof RejectedExecutionException));
+        });
+    }
+
+    @Test
+    void post_whenExecutorThrowsError_propagatesUnloggedAndStopsRemainingHandlers() {
+        withLogs(Level.INFO, logs -> {
+            AssertionError failure = new AssertionError("executor failure");
+            EventBus bus = EventBus.create("error-executor", task -> {
+                throw failure;
+            });
+            Collector healthy = new Collector();
+            bus.register(new Collector(), "id", ThreadMode.THREAD_POOL_EXECUTOR).register(healthy, "id");
+
+            assertSame(failure, assertThrows(AssertionError.class, () -> bus.post("id", "event")));
+
+            assertTrue(healthy.events.isEmpty(), "An Error from the executor must stop delivery to remaining handlers");
+            assertTrue(logs.stream().noneMatch(log -> log.getThrown() == failure), "An Error from the executor propagates instead of being logged");
         });
     }
 
@@ -146,17 +171,20 @@ public class EventBusDiagnosticsTest extends TestBase {
                     filtered.add(event);
                 }
             };
-            bus.register(subscriber, mode);
+            Collector second = new Collector();
+            bus.register(subscriber, mode).register(second);
             ErrorEquality first = new ErrorEquality("first");
             ErrorEquality next = new ErrorEquality("next");
             next.fail = true;
             bus.post(first);
             queued.forEach(Runnable::run);
             queued.clear();
+            second.events.clear();
 
             assertSame(next.failure, assertThrows(AssertionError.class, () -> bus.post(next)));
 
             assertTrue(queued.isEmpty(), "A failed equality check must not enqueue a callback");
+            assertTrue(second.events.isEmpty(), "An Error from equals() must stop delivery to remaining handlers");
             assertTrue(logs.stream().noneMatch(log -> log.getThrown() == next.failure), "An Error from equals() propagates instead of being logged");
 
             next.fail = false;
@@ -166,6 +194,7 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertEquals(2, filtered.size(), "Failed filtering must leave the previous accepted event intact");
             assertSame(first, filtered.get(0));
             assertSame(next, filtered.get(1));
+            assertEquals(2, second.events.size());
         });
     }
 
@@ -211,34 +240,40 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertDoesNotThrow(() -> bus.post("\u4e8b\u4ef6\ud83d\ude80", event));
             assertEquals(1, healthy.events.size());
             assertSame(event, healthy.events.get(0));
-            assertTrue(logs.stream().anyMatch(log -> log.getMessage().getFormattedMessage().contains(ThrowingText.class.getName() + "@")));
-            assertTrue(logs.stream().anyMatch(log -> log.getThrown() != null && "original handler failure".equals(log.getThrown().getMessage())));
+            assertTrue(logs.stream()
+                    .anyMatch(log -> log.getMessage().getFormattedMessage().contains(ThrowingText.class.getName() + "@")
+                            && log.getThrown() instanceof IllegalArgumentException && "original handler failure".equals(log.getThrown().getMessage())));
         });
     }
 
     @ParameterizedTest(name = "linkageFailure={0}")
     @ValueSource(booleans = { false, true })
     void post_whenDescribingFailureThrowsError_deliversToNextHandler(boolean linkageFailure) {
-        EventBus bus = EventBus.create();
-        Object payload = new Object() {
-            @Override
-            public String toString() {
-                if (linkageFailure) {
-                    throw new NoClassDefFoundError("missing formatter");
+        withLogs(Level.ERROR, logs -> {
+            EventBus bus = EventBus.create();
+            Object payload = new Object() {
+                @Override
+                public String toString() {
+                    if (linkageFailure) {
+                        throw new NoClassDefFoundError("missing formatter");
+                    }
+                    throw new AssertionError("invalid diagnostic state");
                 }
-                throw new AssertionError("invalid diagnostic state");
-            }
-        };
-        List<Object> received = new ArrayList<>();
-        bus.register((Subscriber<Object>) event -> {
-            throw new IllegalStateException("handler failed");
-        }, "id");
-        bus.register((Subscriber<Object>) received::add, "id");
+            };
+            List<Object> received = new ArrayList<>();
+            bus.register((Subscriber<Object>) event -> {
+                throw new IllegalStateException("handler failed");
+            }, "id");
+            bus.register((Subscriber<Object>) received::add, "id");
 
-        assertDoesNotThrow(() -> bus.post("id", payload));
+            assertDoesNotThrow(() -> bus.post("id", payload));
 
-        assertEquals(1, received.size());
-        assertSame(payload, received.getFirst());
+            assertEquals(1, received.size());
+            assertSame(payload, received.getFirst());
+            assertTrue(logs.stream()
+                    .anyMatch(log -> log.getMessage().getFormattedMessage().contains(payload.getClass().getName() + "@")
+                            && log.getThrown() instanceof IllegalStateException && "handler failed".equals(log.getThrown().getMessage())));
+        });
     }
 
     @Test

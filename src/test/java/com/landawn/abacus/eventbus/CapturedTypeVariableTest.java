@@ -9,6 +9,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -40,16 +41,6 @@ public class CapturedTypeVariableTest extends TestBase {
     }
 
     @Test
-    void isLostBy_whenClassLoaderReturnsAnotherClassFile_rejectsUnrelatedSignature() throws Exception {
-        // A loader can define a class itself but delegate resource lookup to a different source.
-        byte[] bytes = rewriteFixture(ClassScope.class, writer -> writer);
-        byte[] unrelated = rewriteFixture(Owner.class, writer -> writer);
-        Class<?> listener = defineWithResource(Type.getInternalName(ClassScope.class), bytes, unrelated);
-
-        assertTrue(CapturedTypeVariable.isLostBy(listener.getMethod("on", Number.class)));
-    }
-
-    @Test
     void isLostBy_whenClassSignatureWasStripped_allowsRoutingByHandlerDescriptor() throws Exception {
         Class<?> listener = listenerWithoutClassSignature();
 
@@ -60,6 +51,16 @@ public class CapturedTypeVariableTest extends TestBase {
 
         assertFalse(bus.hasSubscribers(String.class));
         assertEquals(List.of(7), listener.getField("events").get(instance));
+    }
+
+    @Test
+    void isLostBy_whenClassLoaderReturnsAnotherClassFile_rejectsUnrelatedSignature() throws Exception {
+        // A loader can define a class itself but delegate resource lookup to a different source.
+        byte[] bytes = rewriteFixture(ClassScope.class, writer -> writer);
+        byte[] unrelated = rewriteFixture(Owner.class, writer -> writer);
+        Class<?> listener = defineWithResource(Type.getInternalName(ClassScope.class), bytes, unrelated);
+
+        assertTrue(CapturedTypeVariable.isLostBy(listener.getMethod("on", Number.class)));
     }
 
     static class ConstructorScope {
@@ -76,7 +77,7 @@ public class CapturedTypeVariableTest extends TestBase {
         }
     }
 
-    static class Owner<T extends Number> implements java.util.function.Consumer<T> {
+    static class Owner<T extends Number> implements Consumer<T> {
         @Override
         public void accept(T value) {
         }

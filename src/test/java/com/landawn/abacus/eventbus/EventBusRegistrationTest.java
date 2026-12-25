@@ -7,10 +7,12 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -76,8 +78,6 @@ public class EventBusRegistrationTest extends TestBase {
         eventBus.post("id2", "msg2");
 
         assertEquals(List.of("msg2"), subscriber.receivedEvents);
-
-        eventBus.unregister(subscriber);
     }
 
     @Test
@@ -121,12 +121,12 @@ public class EventBusRegistrationTest extends TestBase {
 
     @Test
     void register_whenSubscriberIsNull_rejectsArgument() {
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Object) null, "id"));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(null, ThreadMode.DEFAULT));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Object) null, "id", ThreadMode.DEFAULT));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Subscriber<?>) null, "id"));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register((Subscriber<?>) null, "id", ThreadMode.DEFAULT));
+        assertInvalidArgument(() -> eventBus.register(null), "subscriber");
+        assertInvalidArgument(() -> eventBus.register((Object) null, "id"), "subscriber");
+        assertInvalidArgument(() -> eventBus.register(null, ThreadMode.DEFAULT), "subscriber");
+        assertInvalidArgument(() -> eventBus.register((Object) null, "id", ThreadMode.DEFAULT), "subscriber");
+        assertInvalidArgument(() -> eventBus.register((Subscriber<?>) null, "id"), "subscriber");
+        assertInvalidArgument(() -> eventBus.register((Subscriber<?>) null, "id", ThreadMode.DEFAULT), "subscriber");
         assertEquals(0, eventBus.countOfSubscribers());
     }
 
@@ -150,7 +150,7 @@ public class EventBusRegistrationTest extends TestBase {
     void register_whenTypedLambdaOrMethodReferencePassedDirectly_compilesAndDelivers() {
         List<String> fromLambda = new ArrayList<>();
         List<String> fromMethodRef = new ArrayList<>();
-        java.util.function.Consumer<String> sink = fromMethodRef::add;
+        Consumer<String> sink = fromMethodRef::add;
 
         eventBus.register((String s) -> fromLambda.add(s), "typed");
         eventBus.register(sink::accept, "typed", ThreadMode.DEFAULT);
@@ -164,14 +164,14 @@ public class EventBusRegistrationTest extends TestBase {
     void register_whenNamedObjectSubscriberHasNoId_rejectsUntilIdProvided() {
         final NamedObjectSubscriber subscriber = new NamedObjectSubscriber();
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
+        assertInvalidArgument(() -> eventBus.register(subscriber), "requires a non-empty event ID");
+        assertEquals(0, eventBus.countOfSubscribers());
 
         eventBus.register(subscriber, "named-object");
         eventBus.post("named-object", "hello");
         eventBus.post("hello-without-id");
 
         assertEquals(List.of("hello"), subscriber.received);
-        eventBus.unregister(subscriber);
     }
 
     @ParameterizedTest(name = "eventId={0}")
@@ -180,8 +180,9 @@ public class EventBusRegistrationTest extends TestBase {
         Subscriber<String> subscriber = event -> {
         };
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber, eventId));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber, eventId, ThreadMode.DEFAULT));
+        assertInvalidArgument(() -> eventBus.register(subscriber, eventId), "requires a non-empty event ID");
+        assertInvalidArgument(() -> eventBus.register(subscriber, eventId, ThreadMode.DEFAULT), "requires a non-empty event ID");
+        assertInvalidArgument(() -> eventBus.register((Object) subscriber, ThreadMode.DEFAULT), "requires a non-empty event ID");
         assertEquals(0, eventBus.countOfSubscribers());
     }
 
@@ -190,7 +191,7 @@ public class EventBusRegistrationTest extends TestBase {
         List<String> received = new ArrayList<>();
         Subscriber<String> subscriber = received::add;
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
+        assertInvalidArgument(() -> eventBus.register(subscriber), "requires a non-empty event ID");
         eventBus.register(subscriber, "required");
         eventBus.post("required", "value");
         assertEquals(List.of("value"), received);
@@ -202,7 +203,7 @@ public class EventBusRegistrationTest extends TestBase {
         Subscriber<String> subscriber = received::add;
         eventBus.register(subscriber, "existing");
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(subscriber));
+        assertInvalidArgument(() -> eventBus.register(subscriber), "requires a non-empty event ID");
 
         assertEquals(List.of(subscriber), eventBus.allSubscribers());
         assertEquals(List.of(subscriber), eventBus.subscribers("existing", String.class));
@@ -301,6 +302,11 @@ public class EventBusRegistrationTest extends TestBase {
         public void on(Object event) {
             received.add(event);
         }
+    }
+
+    private static void assertInvalidArgument(Executable action, String expectedFragment) {
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, action);
+        assertTrue(failure.getMessage().contains(expectedFragment), failure.getMessage());
     }
 
     private static Stream<Arguments> callbackRegistrations() {

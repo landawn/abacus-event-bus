@@ -87,22 +87,6 @@ public class EventBusAsyncDispatchTest extends TestBase {
     }
 
     @Test
-    void post_whenAsyncIntervalSuppressesEvent_doesNotEnqueueCallback() {
-        final List<Runnable> queued = new ArrayList<>();
-        final EventBus bus = EventBus.create("async-suppressed", queued::add);
-        final AsyncSubscribers.Throttled subscriber = new LongIntervalSubscriber();
-        bus.register(subscriber);
-
-        bus.post("e1");
-        bus.post("e2");
-
-        assertEquals(1, queued.size(), "a throttled event must not be enqueued");
-        assertTrue(subscriber.received.isEmpty());
-        queued.forEach(Runnable::run);
-        assertEquals(List.of("e1"), subscriber.received);
-    }
-
-    @Test
     void post_whenAsyncIntervalExpires_acceptsEventsBeforeCallbacksRun() throws InterruptedException {
         List<Runnable> queued = new ArrayList<>();
         EventBus bus = EventBus.create("async-interval", queued::add);
@@ -119,6 +103,22 @@ public class EventBusAsyncDispatchTest extends TestBase {
         assertTrue(subscriber.received.isEmpty());
         queued.forEach(Runnable::run);
         assertEquals(List.of("first", "second", "third"), subscriber.received);
+    }
+
+    @Test
+    void post_whenAsyncIntervalSuppressesEvent_doesNotEnqueueCallback() {
+        final List<Runnable> queued = new ArrayList<>();
+        final EventBus bus = EventBus.create("async-suppressed", queued::add);
+        final AsyncSubscribers.Throttled subscriber = new LongIntervalSubscriber();
+        bus.register(subscriber);
+
+        bus.post("e1");
+        bus.post("e2");
+
+        assertEquals(1, queued.size(), "a throttled event must not be enqueued");
+        assertTrue(subscriber.received.isEmpty());
+        queued.forEach(Runnable::run);
+        assertEquals(List.of("e1"), subscriber.received);
     }
 
     @Test

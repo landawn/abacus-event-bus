@@ -4,6 +4,8 @@ import static com.landawn.abacus.eventbus.BridgeFixtures.UNBOXING_SUBSCRIBER;
 import static com.landawn.abacus.eventbus.BridgeFixtures.forwardingBridges;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.defineWithResource;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.lang.reflect.Method;
@@ -30,7 +32,9 @@ public class BridgeTargetTest extends TestBase {
         Method text = type.getMethod("on", String.class);
         Method bridge = type.getMethod("on", Number.class);
         assertEquals(integer, BridgeTarget.resolve(bridge, List.of(text, integer), Set.of(type)));
-        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(bridge, List.of(text), Set.of(type)));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(bridge, List.of(text), Set.of(type)));
+        assertEquals("Cannot identify the overload invoked by " + bridge, failure.getMessage());
+        assertNull(failure.getCause());
     }
 
     @Test
@@ -38,29 +42,38 @@ public class BridgeTargetTest extends TestBase {
         Class<?> type = defineWithResource(Type.getInternalName(Forwarder.class), forwardingBridges(Forwarder.class), true);
         Method bridge = type.getMethod("on", Object.class);
         List<Method> candidates = List.of(type.getMethod("on", Integer.class), type.getMethod("on", String.class));
-        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(bridge, candidates, Set.of(type)));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(bridge, candidates, Set.of(type)));
+        assertEquals("Cannot identify the overload invoked by " + bridge, failure.getMessage());
+        assertNull(failure.getCause());
     }
 
     @ParameterizedTest
     @EnumSource(InvalidResource.class)
     void resolve_whenClassResourceIsInvalid_rejectsResource(InvalidResource kind) throws Exception {
-        byte[] resource = switch (kind) {
-            case DIFFERENT_CLASS -> Base64.getMimeDecoder().decode(UNBOXING_SUBSCRIBER);
-            case TRUNCATED -> new byte[2];
+        Class<?> type = switch (kind) {
+            case MISSING -> defineWithResource(Type.getInternalName(Forwarder.class), forwardingBridges(Forwarder.class), false);
+            case DIFFERENT_CLASS -> defineWithResource(Type.getInternalName(Forwarder.class), forwardingBridges(Forwarder.class),
+                    Base64.getMimeDecoder().decode(UNBOXING_SUBSCRIBER));
+            case TRUNCATED -> defineWithResource(Type.getInternalName(Forwarder.class), forwardingBridges(Forwarder.class), new byte[2]);
         };
-        Class<?> type = defineWithResource(Type.getInternalName(Forwarder.class), forwardingBridges(Forwarder.class), resource);
         Method bridge = type.getMethod("on", Number.class);
         Method target = type.getMethod("on", Integer.class);
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(bridge, List.of(target), Set.of(type)));
-        assertEquals(kind == InvalidResource.TRUNCATED, failure.getCause() != null);
+        assertEquals("Cannot identify the overload invoked by " + bridge, failure.getMessage());
+        if (kind == InvalidResource.TRUNCATED) {
+            assertNotNull(failure.getCause());
+        } else {
+            assertNull(failure.getCause());
+        }
     }
 
     private enum InvalidResource {
-        DIFFERENT_CLASS, TRUNCATED
+        MISSING, DIFFERENT_CLASS, TRUNCATED
     }
 
     /** The same target may appear on multiple control-flow paths, alongside unrelated helper calls. */
     public static class Forwarder {
+        // Exercises the non-matching method name check in BridgeTarget.visitMethod.
         public void forward(Object value) {
         }
 

@@ -2,6 +2,7 @@ package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -12,6 +13,7 @@ import java.net.URLClassLoader;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
+import javax.tools.JavaCompiler;
 import javax.tools.ToolProvider;
 
 import org.junit.jupiter.api.Tag;
@@ -23,7 +25,7 @@ import com.landawn.abacus.util.ThreadMode;
 
 /** Exercises the compiled library with different versions of the contracts visible at runtime. */
 @Tag("unit")
-class EventBusCompatibilityTest extends TestBase {
+public class EventBusCompatibilityTest extends TestBase {
 
     @Test
     void initialize_whenCallbackContractIsBinaryIncompatible_reportsMissingMethod(@TempDir Path classes) throws Exception {
@@ -82,6 +84,7 @@ class EventBusCompatibilityTest extends TestBase {
                 }
                 """);
         try (URLClassLoader loader = libraryLoader(classes, "org.objectweb.asm.")) {
+            assertThrows(ClassNotFoundException.class, () -> loader.loadClass("org.objectweb.asm.ClassReader"));
             Class<?> type = loader.loadClass(EventBus.class.getName());
             Object bus = type.getMethod("create").invoke(null);
             Class<?> factory = loader.loadClass("fixtures.Factory");
@@ -89,7 +92,8 @@ class EventBusCompatibilityTest extends TestBase {
             Method register = type.getMethod("register", Object.class);
 
             InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> register.invoke(bus, listener));
-            assertInstanceOf(TypeNotPresentException.class, failure.getCause());
+            TypeNotPresentException cause = assertInstanceOf(TypeNotPresentException.class, failure.getCause());
+            assertEquals("org.objectweb.asm.ClassVisitor", cause.typeName());
             assertEquals(0, type.getMethod("countOfSubscribers").invoke(bus));
         }
     }
@@ -100,8 +104,10 @@ class EventBusCompatibilityTest extends TestBase {
     }
 
     private static void compile(Path classes, String name, String source) throws Exception {
+        JavaCompiler compiler = ToolProvider.getSystemJavaCompiler();
+        assertNotNull(compiler, "JDK compiler is required");
         Path file = Files.writeString(classes.resolve(name + ".java"), source);
-        assertEquals(0, ToolProvider.getSystemJavaCompiler().run(null, null, null, "--release", "21", "-proc:none", "-d", classes.toString(), file.toString()));
+        assertEquals(0, compiler.run(null, null, null, "--release", "21", "-proc:none", "-d", classes.toString(), file.toString()));
     }
 
     private static URLClassLoader libraryLoader(Path classes, String replaced) throws Exception {

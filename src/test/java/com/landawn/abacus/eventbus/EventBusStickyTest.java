@@ -37,6 +37,28 @@ public class EventBusStickyTest extends TestBase {
     }
 
     @Test
+    void postSticky_whenRepostingSameInstanceToSameChannel_deliversLiveAgainWithoutDuplicatingRetention() {
+        StickyStringSubscriber live = new StickyStringSubscriber();
+        eventBus.register(live, "channel");
+        String event = new String("retained");
+
+        eventBus.postSticky("channel", event).postSticky("channel", event);
+
+        assertEquals(2, live.receivedEvents.size());
+        assertSame(event, live.receivedEvents.get(0));
+        assertSame(event, live.receivedEvents.get(1));
+
+        List<String> retained = eventBus.stickyEvents("channel", String.class);
+        assertEquals(1, retained.size());
+        assertSame(event, retained.get(0));
+
+        StickyStringSubscriber late = new StickyStringSubscriber();
+        eventBus.register(late, "channel");
+        assertEquals(1, late.receivedEvents.size());
+        assertSame(event, late.receivedEvents.get(0));
+    }
+
+    @Test
     void postSticky_whenSameObjectIsPostedToDifferentChannels_retainsIndependentlyPerChannel() {
         String event = new String("retained");
         eventBus.postSticky("old", event);
@@ -218,8 +240,6 @@ public class EventBusStickyTest extends TestBase {
 
         List<Double> doubleEvents = eventBus.stickyEvents(Double.class);
         assertTrue(doubleEvents.isEmpty());
-
-        eventBus.removeAllStickyEvents();
     }
 
     @Test

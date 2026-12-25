@@ -8,9 +8,11 @@ import static com.landawn.abacus.eventbus.EventBusJvmProbe.trackedExecutors;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.ref.Reference;
 import java.lang.ref.WeakReference;
 import java.lang.reflect.Field;
 import java.nio.file.Path;
@@ -152,6 +154,10 @@ public class EventBusExecutorLifecycleTest extends TestBase {
         ExecutorService warmup = Executors.newSingleThreadExecutor();
         LifecycleExecutor tracked = new LifecycleExecutor();
         AtomicInteger childValueCalls = new AtomicInteger();
+        List<WeakReference<ExecutorService>> hooked = trackedExecutors();
+        Field probeField = accessibleField(EventBus.class, "shutdownProbe");
+        Object previousProbe = null;
+        boolean resetProbe = false;
         InheritableThreadLocal<Object> requestContext = new InheritableThreadLocal<>() {
             @Override
             protected Object childValue(Object parentValue) {
@@ -164,11 +170,19 @@ public class EventBusExecutorLifecycleTest extends TestBase {
         try {
             // Installs the process-wide hook first, so the next registration takes the shutdown-probe path.
             EventBus.create("probe-warmup", warmup);
+            synchronized (hooked) {
+                previousProbe = probeField.get(null);
+                probeField.set(null, null);
+                resetProbe = true;
+            }
             requestContext.set("request");
             try {
                 assertDoesNotThrow(() -> EventBus.create("inheriting-caller", tracked));
             } finally {
                 requestContext.remove();
+            }
+            synchronized (hooked) {
+                assertNotNull(probeField.get(null), "The registration should have created a fresh shutdown probe");
             }
 
             invokeShutdownHook();
@@ -176,6 +190,11 @@ public class EventBusExecutorLifecycleTest extends TestBase {
             assertEquals(0, childValueCalls.get(), "No application thread-local callback may run under the registry lock");
             assertTrue(tracked.isShutdown(), "The executor must still be tracked for shutdown");
         } finally {
+            if (resetProbe && previousProbe != null) {
+                synchronized (hooked) {
+                    probeField.set(null, previousProbe);
+                }
+            }
             shutdownAndAwaitTermination(warmup);
             shutdownAndAwaitTermination(tracked);
         }
@@ -267,6 +286,7 @@ public class EventBusExecutorLifecycleTest extends TestBase {
             assertTrue(interrupted.isShutdown());
             assertTrue(healthy.isShutdown(), "All executors must be shut down before waiting starts");
             assertEquals(1, interrupted.awaitCalls);
+            assertEquals(0, healthy.awaitCalls);
         } finally {
             Thread.interrupted();
             shutdownAndAwaitTermination(interrupted);
@@ -309,37 +329,42 @@ public class EventBusExecutorLifecycleTest extends TestBase {
             List<WeakReference<ExecutorService>> hooked = trackedExecutors();
             Field array = accessibleField(ArrayList.class, "elementData");
             ExecutorService survivor = Executors.newFixedThreadPool(1);
-            EventBus.create("survivor", survivor);
-            Object before;
-            synchronized (hooked) {
-                hooked.add(new WeakReference<>(null));
-                before = array.get(hooked);
-            }
             ExecutorService next = Executors.newFixedThreadPool(1);
-            EventBus.create("next", next);
-            synchronized (hooked) {
-                if (array.get(hooked) != before || hooked.size() != 2) {
-                    throw new AssertionError("Replacing one cleared executor should reuse the existing backing array");
+            try {
+                EventBus.create("survivor", survivor);
+                Object before;
+                synchronized (hooked) {
+                    hooked.add(new WeakReference<>(null));
+                    before = array.get(hooked);
                 }
-                for (int i = 0; i < 1_000; i++) {
-                    hooked.add(new WeakReference<>(null)); // As left behind by a collected executor.
+                EventBus.create("next", next);
+                synchronized (hooked) {
+                    if (array.get(hooked) != before || hooked.size() != 2) {
+                        throw new AssertionError("Replacing one cleared executor should reuse the existing backing array");
+                    }
+                    for (int i = 0; i < 1_000; i++) {
+                        hooked.add(new WeakReference<>(null)); // As left behind by a collected executor.
+                    }
                 }
-            }
 
-            EventBus.create("duplicate", next); // Even a duplicate must compact the registry after a burst.
+                EventBus.create("duplicate", next); // Even a duplicate must compact the registry after a burst.
 
-            int capacity;
-            synchronized (hooked) {
-                capacity = ((Object[]) array.get(hooked)).length;
-                if (hooked.size() == 2 && capacity <= 16) {
-                    System.out.println("EVENTBUS_REGISTRY_CAPACITY_OK");
-                } else {
-                    System.out.println("size=" + hooked.size() + " capacity=" + capacity);
+                int capacity;
+                synchronized (hooked) {
+                    capacity = ((Object[]) array.get(hooked)).length;
+                    if (hooked.size() == 2 && capacity <= 16) {
+                        System.out.println("EVENTBUS_REGISTRY_CAPACITY_OK");
+                    } else {
+                        System.out.println("size=" + hooked.size() + " capacity=" + capacity);
+                    }
                 }
+                Reference.reachabilityFence(survivor);
+                Reference.reachabilityFence(next);
+                dumpCoverageIfEnabled();
+            } finally {
+                shutdownAndAwaitTermination(survivor);
+                shutdownAndAwaitTermination(next);
             }
-            java.lang.ref.Reference.reachabilityFence(survivor);
-            java.lang.ref.Reference.reachabilityFence(next);
-            dumpCoverageIfEnabled();
         }
     }
 

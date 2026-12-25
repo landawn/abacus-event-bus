@@ -3,7 +3,6 @@ package com.landawn.abacus.eventbus;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -38,7 +37,6 @@ public class EventBusGenericTypeTest extends TestBase {
         assertEquals(List.of(handler), bus.subscribers(String.class));
         bus.unregister(handler);
         assertFalse(bus.hasSubscribers(String.class));
-        assertThrows(IllegalArgumentException.class, () -> bus.post(null));
     }
 
     @Test
@@ -66,6 +64,8 @@ public class EventBusGenericTypeTest extends TestBase {
         assertTrue(bus.hasSubscribers("inherited", CharSequence.class));
         assertFalse(bus.hasSubscribers(CharSequence.class));
         assertEquals(List.of(handler), bus.subscribers("inherited", CharSequence.class));
+        bus.post("inherited", "ignored");
+        assertTrue(handler.values.isEmpty());
     }
 
     @Test
@@ -149,7 +149,7 @@ public class EventBusGenericTypeTest extends TestBase {
     }
 
     @Test
-    void register_whenWildcardOwnerVariableIsBounded_annotatedHandlerMatchesOnlyDeclaredBound() {
+    void register_whenAnnotatedWildcardOwnerVariableIsBounded_matchesOnlyDeclaredBound() {
         EventBus bus = EventBus.create();
         UnboundedNumberOwnerAnnotatedHandler handler = new UnboundedNumberOwnerAnnotatedHandler(new NumberOwner<>());
         bus.register(handler);

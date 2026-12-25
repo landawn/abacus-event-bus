@@ -25,9 +25,16 @@ public class EventBusUnqualifiedChannelTest extends TestBase {
     @NullAndEmptySource
     void subscribers_whenIdIsNullOrEmpty_usesUnqualifiedChannel(String eventId) {
         StringSubscriber subscriber = new StringSubscriber();
-        eventBus.register(subscriber);
+        Object namedOnly = new Object() {
+            @Subscribe(eventId = "named")
+            public void onInt(Integer event) {
+            }
+        };
+        eventBus.register(subscriber).register(namedOnly);
 
         assertEquals(List.of(subscriber), eventBus.subscribers(eventId, String.class));
+        assertTrue(eventBus.hasSubscribers(eventId, String.class));
+        assertFalse(eventBus.hasSubscribers(eventId, Integer.class));
     }
 
     @ParameterizedTest(name = "eventId={0}")
@@ -60,8 +67,6 @@ public class EventBusUnqualifiedChannelTest extends TestBase {
         assertTrue(eventBus.removeStickyEvent(eventId, "sticky message"));
         assertTrue(eventBus.stickyEvents(String.class).isEmpty());
         assertFalse(eventBus.removeStickyEvent(eventId, "sticky message"));
-
-        eventBus.unregister(handler);
     }
 
     @ParameterizedTest(name = "eventId={0}")

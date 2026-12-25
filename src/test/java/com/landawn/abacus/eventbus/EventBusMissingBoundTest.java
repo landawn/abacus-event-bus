@@ -80,7 +80,8 @@ public class EventBusMissingBoundTest extends TestBase {
         Object listener = loader.loadClass(IntersectionRelay.class.getName()).getConstructor().newInstance();
 
         EventBus bus = EventBus.create();
-        assertThrows(TypeNotPresentException.class, () -> bus.register(listener, "id"));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener, "id"));
+        assertEquals(expectedMissingTypeName(missing), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -98,7 +99,8 @@ public class EventBusMissingBoundTest extends TestBase {
 
         Object inherited = loader.loadClass(InheritedWildcardHandler.class.getName()).getConstructor().newInstance();
         EventBus bus = EventBus.create();
-        assertThrows(TypeNotPresentException.class, () -> bus.register(inherited, "id"));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(inherited, "id"));
+        assertEquals(expectedMissingTypeName(missing), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -257,6 +259,10 @@ public class EventBusMissingBoundTest extends TestBase {
         public DirectWildcardHandler() {
             new IntersectionOwner<>().super();
         }
+    }
+
+    private static String expectedMissingTypeName(Class<?> missing) {
+        return missing == MissingRoot.class ? missing.getName().replace('.', '/') : missing.getName();
     }
 
     private static Stream<Arguments> numericFixtures() {

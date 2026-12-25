@@ -36,7 +36,6 @@ public class EventBusClassLoaderRetentionTest extends TestBase {
         awaitCollected(loader);
         bus.post("still registered");
         assertEquals(1, subscriber.events);
-        bus.unregister(subscriber);
     }
 
     public static class ParentSubscriber {

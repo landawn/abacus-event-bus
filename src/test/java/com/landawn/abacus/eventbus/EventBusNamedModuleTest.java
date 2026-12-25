@@ -152,6 +152,18 @@ public class EventBusNamedModuleTest extends TestBase {
                             bus.register(proxy);
                             throw new AssertionError("Proxy registration required an accessible annotated method");
                         } catch (InaccessibleObjectException expected) {
+                            String message = expected.getMessage();
+                            if (message == null || !message.contains("abacus.event.bus") || message.contains("abacus.common")) {
+                                throw new AssertionError("Expected primary failure to name abacus.event.bus: " + message, expected);
+                            }
+                            Throwable[] suppressed = expected.getSuppressed();
+                            if (suppressed.length != 1 || !(suppressed[0] instanceof InaccessibleObjectException)
+                                    || suppressed[0].getMessage() == null || !suppressed[0].getMessage().contains("abacus.common")) {
+                                throw new AssertionError("Expected single suppressed abacus.common failure", expected);
+                            }
+                            if (bus.countOfSubscribers() != 1) {
+                                throw new AssertionError("Expected direct subscriber to remain registered: " + bus.countOfSubscribers());
+                            }
                             seen.append(",closed");
                         }
                         System.out.print("RESULT=" + seen);
@@ -235,9 +247,13 @@ public class EventBusNamedModuleTest extends TestBase {
                 .filter(argument -> argument.startsWith("-javaagent:") && argument.contains("jacoco"))
                 .map(argument -> argument.contains("append=") ? argument : argument + ",append=true")
                 .forEach(command::add);
-        // The child runs for a moment only; cheap compilation shortens its startup on a loaded machine.
-        command.add("-XX:TieredStopAtLevel=1");
+        // Short-lived child JVM: avoid C2, G1, and large upfront reservations to shorten startup and reduce native commit.
+        command.add("-Xms16m");
         command.add("-Xmx128m");
+        command.add("-XX:+UseSerialGC");
+        command.add("-XX:TieredStopAtLevel=1");
+        command.add("-XX:CICompilerCount=2");
+        command.add("-XX:ReservedCodeCacheSize=32m");
         // ALL-SYSTEM: abacus-common, as an automatic module, needs modules such as java.sql resolved.
         command.add("--add-modules");
         command.add("ALL-SYSTEM,org.objectweb.asm");

@@ -6,10 +6,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
@@ -24,7 +27,10 @@ public class EventBusHandlerValidationTest extends TestBase {
     void register_whenNoSubscriberMethodsExist_rejectsSubscriber() {
         Object noMethodSubscriber = new Object();
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.register(noMethodSubscriber));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> eventBus.register(noMethodSubscriber));
+
+        assertTrue(failure.getMessage().contains("No subscriber method found in class:"), failure.getMessage());
+        assertEquals(0, eventBus.countOfSubscribers());
     }
 
     @ParameterizedTest(name = "privateMethod={0}")
@@ -39,29 +45,17 @@ public class EventBusHandlerValidationTest extends TestBase {
     }
 
     @Test
-    void register_whenOnlyAnnotatedMethodIsPrivate_rejectsNonPublicSubscriberMethod() {
-        assertNonPublicHandlerRejected(new PrivateOnlyAnnotatedSubscriber());
+    void register_whenSuperinterfaceDeclaresAnnotatedStaticMethod_ignoresIt() {
+        final StaticHelperImplementor handler = new StaticHelperImplementor();
+        eventBus.register(handler);
+        eventBus.post("text");
+        assertEquals(List.of("text"), handler.values);
     }
 
-    @Test
-    void register_whenHandlersArePackagePrivateOrProtected_leavesNoPartialRegistration() {
-        class PackagePrivateHandler {
-            @Subscribe
-            public void valid(String event) {
-            }
-
-            @Subscribe
-            void forgottenPublic(Integer event) {
-            }
-        }
-        class ProtectedHandler {
-            @Subscribe
-            protected void onEvent(String event) {
-            }
-        }
-
-        assertNonPublicHandlerRejected(new PackagePrivateHandler());
-        assertNonPublicHandlerRejected(new ProtectedHandler());
+    @ParameterizedTest
+    @MethodSource("nonPublicSubscribers")
+    void register_whenAnnotatedMethodIsNonPublic_rejectsWithoutPartialRegistration(Object subscriber) {
+        assertNonPublicHandlerRejected(subscriber);
     }
 
     @Test
@@ -113,11 +107,47 @@ public class EventBusHandlerValidationTest extends TestBase {
         }
     }
 
+    public interface StaticAnnotatedHelper {
+        @Subscribe
+        static void helper(String event) {
+            throw new AssertionError("A static interface method is not a handler");
+        }
+    }
+
+    public static class StaticHelperImplementor implements StaticAnnotatedHelper {
+        final List<String> values = new ArrayList<>();
+
+        @Subscribe
+        public void onEvent(String event) {
+            values.add(event);
+        }
+    }
+
     interface PrivateInterfaceHelperSubscriber extends Subscriber<String> {
         @Subscribe
         private void helper(String event) {
             throw new AssertionError("Private interface methods are never inherited");
         }
+    }
+
+    private static Stream<Arguments> nonPublicSubscribers() {
+        class PackagePrivateHandler {
+            @Subscribe
+            public void valid(String event) {
+            }
+
+            @Subscribe
+            void forgottenPublic(Integer event) {
+            }
+        }
+        class ProtectedHandler {
+            @Subscribe
+            protected void onEvent(String event) {
+            }
+        }
+        return Stream.of(Arguments.argumentSet("private", new PrivateOnlyAnnotatedSubscriber()),
+                Arguments.argumentSet("package-private with valid sibling", new PackagePrivateHandler()),
+                Arguments.argumentSet("protected", new ProtectedHandler()));
     }
 
     private void assertNonPublicHandlerRejected(Object subscriber) {

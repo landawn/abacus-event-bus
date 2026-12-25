@@ -140,6 +140,21 @@ public class EventBusBridgeResolutionTest extends TestBase {
         assertEquals(List.of("inherited:1", "overload:2"), handler.events);
     }
 
+    @Test
+    void register_whenPublicSubclassOverridesHiddenGenericHandler_deliversOnce() {
+        final HiddenBaseOverride handler = new HiddenBaseOverride();
+        EventBus.create().register(handler).post("text");
+        assertEquals(List.of("override:text"), handler.values);
+    }
+
+    // The bridge from Object reaches the override taking Number. Registering both would deliver twice.
+    @ParameterizedTest
+    @MethodSource("boundedOverrides")
+    void register_whenPublicSubclassOverridesHiddenGenericMethodByErasure_deliversOnce(Object handler, List<String> values) {
+        EventBus.create().register(handler).post(7).post("text");
+        assertEquals(List.of("override:7"), values);
+    }
+
     // Overrides that widen method access
 
     @Test
@@ -191,11 +206,13 @@ public class EventBusBridgeResolutionTest extends TestBase {
     @Test
     void register_whenMethodBoundResolvesToGenericArray_usesOnlyRawOverride() {
         ListArrayOverride listener = new ListArrayOverride();
-        List<?>[] event = { List.of("once") };
+        List<?>[] first = { List.of("first") };
+        List<?>[] second = { List.of("second") };
         EventBus bus = EventBus.create().register(listener);
         assertFalse(bus.hasSubscribers("base", List[].class));
-        bus.register(listener, "all").post("all", event);
-        assertEquals(List.of((Object) event), listener.events);
+        bus.post("base", first).post("child", first);
+        bus.register(listener, "all").post("all", second);
+        assertEquals(List.of((Object) first, (Object) second), listener.events);
     }
 
     @ParameterizedTest(name = "{0} array override")
@@ -360,6 +377,48 @@ public class EventBusBridgeResolutionTest extends TestBase {
         }
     }
 
+    static class HiddenGenericHandlerBase<T> {
+        final List<String> values = new ArrayList<>();
+
+        @Subscribe
+        public void handle(T event) {
+            values.add("base:" + event);
+        }
+    }
+
+    public static class HiddenBaseOverride extends HiddenGenericHandlerBase<String> {
+        @Override
+        @Subscribe
+        public void handle(String event) {
+            values.add("override:" + event);
+        }
+    }
+
+    public static class BoundedHiddenBaseOverride<U extends Number> extends HiddenGenericHandlerBase<U> {
+        @Override
+        @Subscribe
+        public void handle(Number event) {
+            values.add("override:" + event);
+        }
+    }
+
+    static class HiddenGenericSubscriberBase<T> implements Subscriber<T> {
+        final List<String> values = new ArrayList<>();
+
+        @Override
+        public void on(T event) {
+            values.add("contract:" + event);
+        }
+    }
+
+    public static class BoundedHiddenContractOverride<U extends Number> extends HiddenGenericSubscriberBase<U> {
+        @Override
+        @Subscribe
+        public void on(Number event) {
+            values.add("override:" + event);
+        }
+    }
+
     static class ProtectedBase<T> {
         protected void on(T event) {
         }
@@ -469,6 +528,13 @@ public class EventBusBridgeResolutionTest extends TestBase {
         public <C extends String> void handle(final C[] event) {
             events.add("generic");
         }
+    }
+
+    private static Stream<Arguments> boundedOverrides() {
+        BoundedHiddenBaseOverride<Integer> annotated = new BoundedHiddenBaseOverride<>();
+        BoundedHiddenContractOverride<Integer> subscriber = new BoundedHiddenContractOverride<>();
+        return Stream.of(Arguments.argumentSet("annotated handler", annotated, annotated.values),
+                Arguments.argumentSet("Subscriber.on", subscriber, subscriber.values));
     }
 
     private static Stream<Arguments> arrayOverrides() {

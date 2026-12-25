@@ -30,8 +30,10 @@ public class EventBusRegistryStorageTest extends TestBase {
 
     /** Unregistering a burst from a replayed callback replaces the map that the running replay looks itself up in. */
     @Test
-    void register_whenReplayCompactsRegistrations_finishesItsOwnReplay() {
+    void register_whenReplayCompactsRegistrations_finishesItsOwnReplay() throws Exception {
+        final Field registrations = accessibleField(EventBus.class, "registrations");
         final List<Subscriber<Object>> burst = registerCallbacks("burst", 128);
+        final Object peakTable = registrations.get(eventBus);
         eventBus.postSticky("first").postSticky("second").postSticky("third");
         final List<String> received = new ArrayList<>();
         eventBus.register(new Object() {
@@ -42,6 +44,7 @@ public class EventBusRegistryStorageTest extends TestBase {
             }
         });
 
+        assertNotSame(peakTable, registrations.get(eventBus));
         assertHaveSameElements(List.of("first", "second", "third"), received);
         assertEquals(1, eventBus.countOfSubscribers());
     }

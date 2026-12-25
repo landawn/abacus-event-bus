@@ -35,14 +35,7 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
     @ValueSource(classes = { TextSubscriber.class, TextListener.class, CompositeSubscriber.class })
     void register_whenProxyImplementsGenericCallback_usesOnlySpecializedHandler(Class<?> contract) {
         final List<Object> events = new ArrayList<>();
-        final Object proxy = recordingProxy(events, Runnable.class, contract);
-
-        final EventBus bus = EventBus.create().register(proxy);
-        assertTrue(bus.subscribers(String.class).isEmpty());
-        assertTrue(bus.subscribers("parent", String.class).isEmpty());
-        bus.post("text", 3).post("text", "first");
-        bus.register(proxy, "override").post("override", "second");
-        assertEquals(List.of("first", "second"), events);
+        assertSpecializedDelivery(recordingProxy(events, Runnable.class, contract), events);
     }
 
     @ParameterizedTest(name = "raw parent {0}")
@@ -62,15 +55,6 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
         bus.post("unqualified").post("numbers", "wrong").post("numbers", 1).post("text", "live");
         bus.register(proxy, "all").post("all", 2).post("all", "once");
         assertEquals(List.of(1, "live", 2, "once"), events);
-    }
-
-    @Test
-    void register_whenProxyInheritsConflictingSpecializations_rejectsRegistration() {
-        Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { ConflictingListener.class }, (obj, method, args) -> null);
-        EventBus bus = EventBus.create();
-
-        assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
-        assertEquals(0, bus.countOfSubscribers());
     }
 
     // Generated callbacks
@@ -107,15 +91,6 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
         assertSpecializedDelivery(listener, events);
     }
 
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("conflictingAdapters")
-    void register_whenAdapterInheritsConflictingSpecializations_rejectsRegistration(ConflictingListener listener) {
-        EventBus bus = EventBus.create();
-        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
-        assertTrue(error.getMessage().contains("Conflicting @Subscribe"), error.getMessage());
-        assertEquals(0, bus.countOfSubscribers());
-    }
-
     @Test
     void register_whenLambdaFunctionalInterfaceDeclaresDefaultHandler_preservesDefaultAndFunctionalContracts() {
         List<String> events = new ArrayList<>();
@@ -125,6 +100,15 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
         assertTrue(bus.subscribers("base", Integer.class).isEmpty());
         bus.post("direct").post("base", 1).post("ping", 2).post(3);
         assertEquals(List.of("direct", "ping:2"), events);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("conflictingAdapters")
+    void register_whenAdapterInheritsConflictingSpecializations_rejectsRegistration(ConflictingListener listener) {
+        EventBus bus = EventBus.create();
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+        assertTrue(error.getMessage().contains("Conflicting @Subscribe"), error.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     // Generated classes list a generic interface without its type arguments. The callback retains its fixed type.
@@ -224,11 +208,13 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
     }
 
     private static Stream<Named<ConflictingListener>> conflictingAdapters() {
+        ConflictingListener jdkProxy = (ConflictingListener) Proxy.newProxyInstance(EventBusInterfaceAdapterTest.class.getClassLoader(),
+                new Class<?>[] { ConflictingListener.class }, (obj, method, args) -> null);
         ConflictingListener lambda = event -> {
         };
         MethodHandle noop = MethodHandles.empty(MethodType.methodType(void.class, String.class));
-        ConflictingListener proxy = MethodHandleProxies.asInterfaceInstance(ConflictingListener.class, noop);
-        return Stream.of(Named.of("lambda", lambda), Named.of("method handle proxy", proxy));
+        ConflictingListener methodHandleProxy = MethodHandleProxies.asInterfaceInstance(ConflictingListener.class, noop);
+        return Stream.of(Named.of("JDK proxy", jdkProxy), Named.of("lambda", lambda), Named.of("method handle proxy", methodHandleProxy));
     }
 
     private static void assertSpecializedDelivery(Object listener, List<Object> events) {

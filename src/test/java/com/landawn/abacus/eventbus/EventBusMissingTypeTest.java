@@ -35,7 +35,9 @@ public class EventBusMissingTypeTest extends TestBase {
         Object listener = type.getConstructor().newInstance();
         assertThrows(TypeNotPresentException.class, type::getGenericInterfaces);
 
-        EventBus.create().register(listener).post("delivered");
+        EventBus bus = EventBus.create().register(listener);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(1).post("delivered");
         assertEquals("delivered", type.getField("received").get(listener));
     }
 
@@ -55,17 +57,6 @@ public class EventBusMissingTypeTest extends TestBase {
     }
 
     @Test
-    void register_whenSiblingHidesTheTypeOfAnInheritedDefault_rejectsRegistration() throws Exception {
-        ClassLoader defaultLoader = fixtureLoader(OptionalElement.class, EventBusMissingTypeTest.class, SubscriberFixtures.class, UnrelatedGeneric.class,
-                DefaultGenericHandler.class, InheritedDefaultWithMissingSibling.class);
-        Class<?> defaultType = defaultLoader.loadClass(InheritedDefaultWithMissingSibling.class.getName());
-        Object inheritedDefault = defaultType.getConstructor().newInstance();
-        assertThrows(TypeNotPresentException.class, defaultType::getGenericInterfaces);
-        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(inheritedDefault));
-        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(inheritedDefault, "id"));
-    }
-
-    @Test
     void register_whenCallbackErasesToObject_distinguishesExplicitObjectFromAMissingArgument() throws Exception {
         ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusMissingTypeTest.class, SubscriberFixtures.class, UnrelatedGeneric.class,
                 GenericCallback.class, ObjectCallbackWithMissingSibling.class, MissingCallback.class);
@@ -74,11 +65,30 @@ public class EventBusMissingTypeTest extends TestBase {
         Object unknown = loader.loadClass(MissingCallback.class.getName()).getConstructor().newInstance();
         EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> bus.register(unknown, "any"));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(unknown, "any"));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
         assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
         assertEquals(0, bus.countOfSubscribers());
         bus.register(listener, "any").post("ignored").post("any", 3).post("any", "ok");
         assertEquals(List.of(3, "ok"), type.getField("received").get(listener));
+    }
+
+    @Test
+    void register_whenSiblingHidesTheTypeOfAnInheritedDefault_rejectsRegistration() throws Exception {
+        ClassLoader defaultLoader = fixtureLoader(OptionalElement.class, EventBusMissingTypeTest.class, SubscriberFixtures.class, UnrelatedGeneric.class,
+                DefaultGenericHandler.class, InheritedDefaultWithMissingSibling.class);
+        Class<?> defaultType = defaultLoader.loadClass(InheritedDefaultWithMissingSibling.class.getName());
+        Object inheritedDefault = defaultType.getConstructor().newInstance();
+        assertThrows(TypeNotPresentException.class, defaultType::getGenericInterfaces);
+
+        EventBus bus = EventBus.create();
+        TypeNotPresentException unqualified = assertThrows(TypeNotPresentException.class, () -> bus.register(inheritedDefault));
+        assertEquals(OptionalElement.class.getName(), unqualified.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+
+        TypeNotPresentException named = assertThrows(TypeNotPresentException.class, () -> bus.register(inheritedDefault, "id"));
+        assertEquals(OptionalElement.class.getName(), named.typeName());
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     // Erased method parameters
@@ -149,7 +159,7 @@ public class EventBusMissingTypeTest extends TestBase {
         EventBus bus = EventBus.create().register(listener);
 
         assertTrue(bus.subscribers(String.class).isEmpty());
-        bus.post(List.of());
+        bus.post("ignored").post(List.of());
         assertEquals(List.of(List.of()), listener.getClass().getField("received").get(listener));
     }
 
@@ -189,7 +199,9 @@ public class EventBusMissingTypeTest extends TestBase {
         Object listener = loader.loadClass(WildcardOwnerSubscriber.class.getName()).getConstructor().newInstance();
 
         EventBus bus = EventBus.create();
-        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        String expectedTypeName = missing == DisposableEvent.class ? missing.getName().replace('.', '/') : missing.getName();
+        assertEquals(expectedTypeName, failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 

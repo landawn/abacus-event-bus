@@ -38,7 +38,18 @@ final class FixtureClassLoader {
         return new ClassLoader(FixtureClassLoader.class.getClassLoader()) {
             @Override
             public InputStream getResourceAsStream(String resource) {
-                return exposeBytecode || !resource.endsWith(".class") ? super.getResourceAsStream(resource) : null;
+                if (!exposeBytecode && resource.endsWith(".class")) {
+                    return null;
+                }
+                if (resource.endsWith(".class")) {
+                    String normalized = resource.startsWith("/") ? resource.substring(1) : resource;
+                    String className = normalized.substring(0, normalized.length() - ".class".length()).replace('/', '.');
+                    byte[] bytes = definitions.get(className);
+                    if (bytes != null) {
+                        return new ByteArrayInputStream(bytes);
+                    }
+                }
+                return super.getResourceAsStream(resource);
             }
 
             @Override

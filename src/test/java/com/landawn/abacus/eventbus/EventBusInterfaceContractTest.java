@@ -69,8 +69,10 @@ public class EventBusInterfaceContractTest extends TestBase {
     @Test
     void register_whenEqualAnnotationsDisagreeOnEventType_requiresAnnotatedOverrideInEitherOrder() {
         EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(new GenericFirstInteger()));
-        assertThrows(IllegalArgumentException.class, () -> bus.register(new NumberFirstInteger()));
+        IllegalArgumentException genericFirst = assertThrows(IllegalArgumentException.class, () -> bus.register(new GenericFirstInteger()));
+        assertTrue(genericFirst.getMessage().contains("Conflicting @Subscribe"), genericFirst.getMessage());
+        IllegalArgumentException numberFirst = assertThrows(IllegalArgumentException.class, () -> bus.register(new NumberFirstInteger()));
+        assertTrue(numberFirst.getMessage().contains("Conflicting @Subscribe"), numberFirst.getMessage());
         assertEquals(0, bus.countOfSubscribers());
 
         ExplicitNumbers listener = new ExplicitNumbers();
@@ -84,8 +86,7 @@ public class EventBusInterfaceContractTest extends TestBase {
     void register_whenProxyAnnotatesOnlyOneOfTwoConflictingContracts_rejectsRegistration(boolean annotatedFirst) {
         final Class<?>[] order = annotatedFirst ? new Class<?>[] { AnnotatedIntegerContract.class, RunnableContract.class }
                 : new Class<?>[] { RunnableContract.class, AnnotatedIntegerContract.class };
-        final Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), order,
-                (self, method, args) -> "hashCode".equals(method.getName()) ? (Object) System.identityHashCode(self) : null);
+        final Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), order, (self, method, args) -> null);
         final EventBus bus = EventBus.create();
         final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
         assertTrue(error.getMessage().contains("Conflicting generic bindings"), error.getMessage());
@@ -95,11 +96,14 @@ public class EventBusInterfaceContractTest extends TestBase {
     /** No event type satisfies both raw interfaces, but that only matters while one of their declarations is in effect. */
     @Test
     void register_whenRawInterfacesHaveIncompatibleBounds_requiresAnnotatedOverride() {
-        final AnnotatedRawOverride handler = new AnnotatedRawOverride();
-        final EventBus bus = EventBus.create().register(handler).post("inherited", 1).post("override", 2).post("override", "text");
-        assertEquals(List.of(2, "text"), handler.events);
+        final EventBus bus = EventBus.create();
+        final IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> bus.register(new UnannotatedRawOverride()));
+        assertTrue(failure.getMessage().contains("Conflicting generic bindings"), failure.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
 
-        assertThrows(IllegalArgumentException.class, () -> bus.register(new UnannotatedRawOverride()));
+        final AnnotatedRawOverride handler = new AnnotatedRawOverride();
+        bus.register(handler).post("inherited", 1).post("override", 2).post("override", "text");
+        assertEquals(List.of(2, "text"), handler.events);
         assertEquals(1, bus.countOfSubscribers());
     }
 

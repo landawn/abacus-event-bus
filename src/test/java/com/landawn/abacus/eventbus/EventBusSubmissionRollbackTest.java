@@ -17,6 +17,7 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -27,6 +28,7 @@ import com.landawn.abacus.util.ThreadMode;
 /** Public posting after executor rejection, including reentrant and concurrent deduplication checks. */
 @Tag("unit")
 @Timeout(30)
+@ResourceLock("eventbus-logger")
 public class EventBusSubmissionRollbackTest extends TestBase {
 
     @Test
@@ -44,7 +46,7 @@ public class EventBusSubmissionRollbackTest extends TestBase {
         assertDoesNotThrow(() -> bus.post("e2"));
 
         assertEquals(2, offered.get(), "e1 was never delivered, so the interval slot it reserved must be given back to e2");
-        assertEquals(0, subscriber.received.size());
+        assertTrue(subscriber.received.isEmpty());
     }
 
     @Test

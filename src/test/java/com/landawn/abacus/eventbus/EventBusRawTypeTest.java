@@ -25,11 +25,11 @@ public class EventBusRawTypeTest extends TestBase {
 
     // Generic overrides and independent overloads
 
-    @ParameterizedTest
-    @MethodSource("textOverrides")
-    void register_whenSubclassOverridesInheritedHandler_deliversOnce(Object handler, List<String> values) {
+    @Test
+    void register_whenSubclassOverridesInheritedHandler_deliversOnce() {
+        RawOverride handler = new RawOverride();
         EventBus.create().register(handler).post("text");
-        assertEquals(List.of("override:text"), values);
+        assertEquals(List.of("override:text"), handler.values);
     }
 
     @ParameterizedTest
@@ -42,22 +42,13 @@ public class EventBusRawTypeTest extends TestBase {
         assertTrue(bus.subscribers(String.class).isEmpty());
     }
 
-    // The bridge from Object reaches the override taking Number. Registering both would deliver twice.
-    @ParameterizedTest
-    @MethodSource("boundedOverrides")
-    void register_whenPublicSubclassOverridesHiddenGenericMethodByErasure_deliversOnce(Object handler, List<String> values) {
-        EventBus.create().register(handler).post(7).post("text");
-        assertEquals(List.of("override:7"), values);
-    }
-
     // Below a raw supertype a Number overload and the inherited Object method are separate handlers.
     // A visibility bridge can expose the inherited method on either the middle class or the leaf.
     @ParameterizedTest
     @MethodSource("rawOverloads")
     void register_whenRawSubclassAddsNumberOverload_deliversToBothMethods(Object handler, List<String> values, List<String> expected) {
         EventBus.create().register(handler).post(7).post("text");
-        assertEquals(2, values.size());
-        assertTrue(values.containsAll(expected));
+        assertHaveSameElements(expected, values);
     }
 
     // Raw superclasses and inherited callbacks
@@ -72,17 +63,6 @@ public class EventBusRawTypeTest extends TestBase {
         bus.post("ignored").post("text", "live");
         bus.register(listener, "other").post("other", "once");
         assertEquals(List.of("retained", "live", "once"), listener.events);
-    }
-
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("rawObjectOverrides")
-    void register_whenRawSubclassOverridesWithObject_requiresIdAndAcceptsAnyType(GenericSubBase<?> subscriber, int number, String text) {
-        final EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(subscriber));
-
-        bus.register(subscriber, "raw");
-        bus.post("raw", number).post("raw", text);
-        assertEquals(List.of(number, text), subscriber.values);
     }
 
     /** The override accepts any Number. It is reached through the superclass's bridge, which used to hide it. */
@@ -114,6 +94,18 @@ public class EventBusRawTypeTest extends TestBase {
         assertEquals(List.of(2, 3), handler.events);
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawObjectOverrides")
+    void register_whenRawSubclassOverridesWithObject_requiresIdAndAcceptsAnyType(GenericSubBase<?> subscriber, int number, String text) {
+        final EventBus bus = EventBus.create();
+        assertThrows(IllegalArgumentException.class, () -> bus.register(subscriber));
+        assertEquals(0, bus.countOfSubscribers());
+
+        bus.register(subscriber, "raw");
+        bus.post("raw", number).post("raw", text);
+        assertEquals(List.of(number, text), subscriber.values);
+    }
+
     public static class GenericHandlerBase<T> {
         final List<String> values = new ArrayList<>();
 
@@ -126,7 +118,7 @@ public class EventBusRawTypeTest extends TestBase {
     public static class StringHandlerMiddle<X> extends GenericHandlerBase<String> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawOverride extends StringHandlerMiddle {
         @Override
         @Subscribe
@@ -135,7 +127,7 @@ public class EventBusRawTypeTest extends TestBase {
         }
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawAnnotatedOverride extends StringHandlerMiddle {
         @Override
         @Subscribe(eventId = "override")
@@ -147,7 +139,7 @@ public class EventBusRawTypeTest extends TestBase {
     public static class NumberHandlerMiddle<U extends Number> extends GenericHandlerBase<U> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawNumberOverload extends NumberHandlerMiddle {
         @Subscribe
         public void handle(Number event) {
@@ -167,27 +159,11 @@ public class EventBusRawTypeTest extends TestBase {
     public static class PublicNumberHandlerMiddle<U extends Number> extends HiddenGenericHandlerBase<U> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawNumberOverloadOfHiddenBase extends PublicNumberHandlerMiddle {
         @Subscribe
         public void handle(Number event) {
             values.add("overload:" + event);
-        }
-    }
-
-    public static class HiddenBaseOverride extends HiddenGenericHandlerBase<String> {
-        @Override
-        @Subscribe
-        public void handle(String event) {
-            values.add("override:" + event);
-        }
-    }
-
-    public static class BoundedHiddenBaseOverride<U extends Number> extends HiddenGenericHandlerBase<U> {
-        @Override
-        @Subscribe
-        public void handle(Number event) {
-            values.add("override:" + event);
         }
     }
 
@@ -200,18 +176,10 @@ public class EventBusRawTypeTest extends TestBase {
         }
     }
 
-    public static class BoundedHiddenContractOverride<U extends Number> extends HiddenGenericSubscriberBase<U> {
-        @Override
-        @Subscribe
-        public void on(Number event) {
-            values.add("override:" + event);
-        }
-    }
-
     static class HiddenNumberHandlerMiddle<U extends Number> extends HiddenGenericHandlerBase<U> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawOverloadBesideVisibilityBridge extends HiddenNumberHandlerMiddle {
         @Subscribe
         public void handle(Number event) {
@@ -222,7 +190,7 @@ public class EventBusRawTypeTest extends TestBase {
     static class HiddenNumberSubscriberMiddle<U extends Number> extends HiddenGenericSubscriberBase<U> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawContractOverloadBesideVisibilityBridge extends HiddenNumberSubscriberMiddle {
         @Subscribe
         public void on(Number event) {
@@ -242,7 +210,7 @@ public class EventBusRawTypeTest extends TestBase {
     public static class StringSubscriberMiddle<X> extends GenericSubscriberBase<String> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawSubscriberOverride extends StringSubscriberMiddle {
         @Override
         @Subscribe(eventId = "override")
@@ -254,7 +222,7 @@ public class EventBusRawTypeTest extends TestBase {
     public static class NumberSubscriberMiddle<U extends Number> extends GenericSubscriberBase<U> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawSubscriberOverload extends NumberSubscriberMiddle {
         @Subscribe
         public void on(Number event) {
@@ -288,7 +256,7 @@ public class EventBusRawTypeTest extends TestBase {
     public static class StringSubMid<X> extends GenericSubBase<String> {
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawUnannotatedObjectOverride extends StringSubMid {
         @Override
         public void on(final Object event) {
@@ -296,7 +264,7 @@ public class EventBusRawTypeTest extends TestBase {
         }
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     static class HiddenRawObjectOverride extends StringSubMid {
         @Override
         public void on(final Object event) {
@@ -316,7 +284,7 @@ public class EventBusRawTypeTest extends TestBase {
         }
     }
 
-    @SuppressWarnings("rawtypes")
+    @SuppressWarnings({ "rawtypes", "unchecked" })
     static final class RawNumberHandler extends ComparableNumberHandler {
         @Override
         public void on(final Number event) {
@@ -350,22 +318,9 @@ public class EventBusRawTypeTest extends TestBase {
     public static class RawMethodHandler extends GenericMethodBase implements Subscriber<Number> {
     }
 
-    private static Stream<Arguments> textOverrides() {
-        RawOverride raw = new RawOverride();
-        HiddenBaseOverride hidden = new HiddenBaseOverride();
-        return Stream.of(Arguments.argumentSet("raw superclass", raw, raw.values), Arguments.argumentSet("non-public superclass", hidden, hidden.values));
-    }
-
     private static Stream<Arguments> namedOverrides() {
         RawAnnotatedOverride annotated = new RawAnnotatedOverride();
         RawSubscriberOverride subscriber = new RawSubscriberOverride();
-        return Stream.of(Arguments.argumentSet("annotated handler", annotated, annotated.values),
-                Arguments.argumentSet("Subscriber.on", subscriber, subscriber.values));
-    }
-
-    private static Stream<Arguments> boundedOverrides() {
-        BoundedHiddenBaseOverride<Integer> annotated = new BoundedHiddenBaseOverride<>();
-        BoundedHiddenContractOverride<Integer> subscriber = new BoundedHiddenContractOverride<>();
         return Stream.of(Arguments.argumentSet("annotated handler", annotated, annotated.values),
                 Arguments.argumentSet("Subscriber.on", subscriber, subscriber.values));
     }

@@ -5,6 +5,8 @@ import static com.landawn.abacus.eventbus.EventBusJvmProbe.dumpCoverageIfEnabled
 import static com.landawn.abacus.eventbus.EventBusJvmProbe.findShutdownHook;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
+import java.lang.reflect.Method;
+import java.lang.reflect.ReflectPermission;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.AccessControlContext;
@@ -14,6 +16,7 @@ import java.security.Permission;
 import java.security.Permissions;
 import java.security.PrivilegedAction;
 import java.security.ProtectionDomain;
+import java.util.Arrays;
 import java.util.List;
 import java.util.PropertyPermission;
 import java.util.Set;
@@ -76,14 +79,14 @@ public class EventBusSecurityManagerTest extends TestBase {
             com.landawn.abacus.logging.LoggerFactory.getLogger(ShutdownHooksDeniedProbe.class);
             System.setSecurityManager(new SecurityManager() {
                 @Override
-                public void checkPermission(java.security.Permission permission) {
+                public void checkPermission(Permission permission) {
                     if (permission instanceof RuntimePermission && "shutdownHooks".equals(permission.getName())) {
                         throw new SecurityException("expected: shutdown hooks are denied");
                     }
                 }
 
                 @Override
-                public void checkPermission(java.security.Permission permission, Object context) {
+                public void checkPermission(Permission permission, Object context) {
                     checkPermission(permission);
                 }
             });
@@ -264,7 +267,7 @@ public class EventBusSecurityManagerTest extends TestBase {
             AtomicReference<Thread> denyShutdown = new AtomicReference<>();
             System.setSecurityManager(new SecurityManager() {
                 @Override
-                public void checkPermission(java.security.Permission permission) {
+                public void checkPermission(Permission permission) {
                     if (permission instanceof RuntimePermission && "modifyThreadGroup".equals(permission.getName())) {
                         throw new SecurityException("expected: the system thread group is guarded");
                     }
@@ -275,7 +278,7 @@ public class EventBusSecurityManagerTest extends TestBase {
                 }
 
                 @Override
-                public void checkPermission(java.security.Permission permission, Object context) {
+                public void checkPermission(Permission permission, Object context) {
                     checkPermission(permission);
                 }
             });
@@ -300,7 +303,7 @@ public class EventBusSecurityManagerTest extends TestBase {
             }
             // The application thread above sits one level under main, so its walk hits the parent-access denial.
             // This call sits in main itself, directly under the system group, so the first getParent() is denied.
-            java.lang.reflect.Method topLevel = EventBus.class.getDeclaredMethod("topLevelThreadGroup");
+            Method topLevel = EventBus.class.getDeclaredMethod("topLevelThreadGroup");
             topLevel.setAccessible(true);
             if (topLevel.invoke(null) != main) {
                 System.out.println("Caller in the main group resolved a different group");
@@ -339,9 +342,8 @@ public class EventBusSecurityManagerTest extends TestBase {
             EventBus bus = EventBus.create();
             System.setSecurityManager(new SecurityManager() {
                 @Override
-                public void checkPermission(java.security.Permission permission) {
-                    if (permission instanceof java.lang.reflect.ReflectPermission && "suppressAccessChecks".equals(permission.getName())
-                            && calledByEventBusOrClassUtil()) {
+                public void checkPermission(Permission permission) {
+                    if (permission instanceof ReflectPermission && "suppressAccessChecks".equals(permission.getName()) && calledByEventBusOrClassUtil()) {
                         throw new SecurityException("expected: access checks cannot be suppressed");
                     }
                 }
@@ -358,7 +360,7 @@ public class EventBusSecurityManagerTest extends TestBase {
                 }
 
                 @Override
-                public void checkPermission(java.security.Permission permission, Object context) {
+                public void checkPermission(Permission permission, Object context) {
                     checkPermission(permission);
                 }
             });
@@ -374,7 +376,7 @@ public class EventBusSecurityManagerTest extends TestBase {
                     dumpCoverageIfEnabled();
                     System.out.println("EVENTBUS_ACCESS_FAILURE_OK");
                 } else {
-                    System.out.println("Fallback failure was not suppressed: " + java.util.Arrays.toString(suppressed));
+                    System.out.println("Fallback failure was not suppressed: " + Arrays.toString(suppressed));
                 }
             }
         }

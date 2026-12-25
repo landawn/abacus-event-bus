@@ -98,7 +98,9 @@ public class EventBusIntersectionBoundTest extends TestBase {
     @Test
     void register_whenIntersectionBoundsDifferOnlyInOrder_registersOneHandler() {
         final ReorderedBoundsListener listener = new ReorderedBoundsListener();
-        EventBus.create().register(listener).post(new RunnableText("all bounds"));
+        final EventBus bus = EventBus.create().register(listener);
+        assertFalse(bus.hasSubscribers(String.class));
+        bus.post("ignored").post(new RunnableText("all bounds"));
         assertEquals(1, listener.calls);
     }
 
@@ -115,17 +117,11 @@ public class EventBusIntersectionBoundTest extends TestBase {
                     case "equals" -> self == args[0];
                     default -> "proxy";
                 });
-        EventBus.create().register(proxy).post(new RunnableText("proxy"));
-        assertEquals(1, proxied.size());
-    }
-
-    @Test
-    void register_whenIntersectionBoundsDifferBeyondErasure_rejectsSharedProxyHandler() {
-        final Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { RunnableTextComparable.class, RunnableCloseable.class },
-                (self, method, args) -> null);
-        final EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
-        assertEquals(0, bus.countOfSubscribers());
+        final RunnableText event = new RunnableText("proxy");
+        final EventBus bus = EventBus.create().register(proxy);
+        assertFalse(bus.hasSubscribers(RunnableCharSequence.class));
+        bus.post(new RunnableCharSequence("missing comparable")).post(event);
+        assertEquals(List.of(event), proxied);
     }
 
     @ParameterizedTest
@@ -149,6 +145,16 @@ public class EventBusIntersectionBoundTest extends TestBase {
         bus.post(42).post(java.nio.CharBuffer.wrap("only text")).post("both");
 
         assertEquals(List.of("both"), type.getMethod("events").invoke(listener));
+    }
+
+    @Test
+    void register_whenIntersectionBoundsDifferBeyondErasure_rejectsSharedProxyHandler() {
+        final Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { RunnableTextComparable.class, RunnableCloseable.class },
+                (self, method, args) -> null);
+        final EventBus bus = EventBus.create();
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+        assertTrue(error.getMessage().contains("Conflicting @Subscribe"), error.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     // Resolved parameters, captured variables and arrays

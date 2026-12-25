@@ -31,8 +31,6 @@ public class EventBusSubscriberQueryTest extends TestBase {
 
         List<Object> noSubscribers = eventBus.subscribers(Integer.class);
         assertTrue(noSubscribers.isEmpty());
-
-        eventBus.unregister(subscriber);
     }
 
     @Test
@@ -45,8 +43,6 @@ public class EventBusSubscriberQueryTest extends TestBase {
 
         List<Object> subSubs = eventBus.subscribers(SubEvent.class);
         assertEquals(List.of(subscriber), subSubs);
-
-        eventBus.unregister(subscriber);
     }
 
     @Test
@@ -55,10 +51,8 @@ public class EventBusSubscriberQueryTest extends TestBase {
         };
         eventBus.register(subscriber, "testId");
 
-        List<Object> subscribers = eventBus.subscribers("testId", String.class);
-        assertEquals(List.of(subscriber), subscribers);
-
-        eventBus.unregister(subscriber);
+        assertEquals(List.of(subscriber), eventBus.subscribers("testId", String.class));
+        assertEquals(List.of(subscriber), eventBus.subscribers("testId", Integer.class));
     }
 
     @Test
@@ -83,8 +77,6 @@ public class EventBusSubscriberQueryTest extends TestBase {
 
         List<Object> result = eventBus.subscribers("nonExistent", String.class);
         assertTrue(result.isEmpty());
-
-        eventBus.unregister(subscriber);
     }
 
     @Test
@@ -113,25 +105,38 @@ public class EventBusSubscriberQueryTest extends TestBase {
         assertTrue(eventBus.subscribers("other", String.class).isEmpty());
 
         eventBus.register(first, "named").register(second, "named").register(first, "named");
-        assertEquals(2, eventBus.subscribers("named", String.class).size());
+        List<Object> named = eventBus.subscribers("named", String.class);
+        assertEquals(2, named.size());
+        assertTrue(named.stream().anyMatch(listener -> listener == first));
+        assertTrue(named.stream().anyMatch(listener -> listener == second));
         assertTrue(eventBus.subscribers(String.class).isEmpty());
     }
 
     @Test
     void allSubscribers_whenChannelsDiffer_includesEveryInstance() {
+        record Listener(int key) {
+            @Subscribe
+            public void onEvent(String event) {
+            }
+        }
         Subscriber<String> subscriber1 = event -> {
         };
         Subscriber<Integer> subscriber2 = event -> {
         };
+        Listener equal1 = new Listener(1);
+        Listener equal2 = new Listener(1);
 
         eventBus.register(subscriber1, "id1");
         eventBus.register(subscriber2, "id2");
+        eventBus.register(equal1, "id1");
+        eventBus.register(equal2, "id2");
 
         List<Object> allSubscribers = eventBus.allSubscribers();
-        assertHaveSameElements(List.of(subscriber1, subscriber2), allSubscribers);
-
-        eventBus.unregister(subscriber1);
-        eventBus.unregister(subscriber2);
+        assertEquals(4, allSubscribers.size());
+        assertTrue(allSubscribers.stream().anyMatch(subscriber -> subscriber == subscriber1));
+        assertTrue(allSubscribers.stream().anyMatch(subscriber -> subscriber == subscriber2));
+        assertTrue(allSubscribers.stream().anyMatch(subscriber -> subscriber == equal1));
+        assertTrue(allSubscribers.stream().anyMatch(subscriber -> subscriber == equal2));
     }
 
     @Test
@@ -184,6 +189,29 @@ public class EventBusSubscriberQueryTest extends TestBase {
         assertFalse(eventBus.hasAnySubscribers(Integer.class));
         eventBus.unregister(subscriber);
         assertFalse(eventBus.hasAnySubscribers(String.class));
+    }
+
+    @Test
+    void hasSubscribers_whenIdIsSpecified_matchesChannelAndTypePolicy() {
+        Object flexible = new Object() {
+            @Subscribe(eventId = "flexible")
+            public void onText(CharSequence event) {
+            }
+        };
+        Object strict = new Object() {
+            @Subscribe(eventId = "strict", strictEventType = true)
+            public void onText(CharSequence event) {
+            }
+        };
+        eventBus.register(flexible).register(strict);
+
+        assertTrue(eventBus.hasSubscribers("flexible", CharSequence.class));
+        assertTrue(eventBus.hasSubscribers("flexible", String.class));
+        assertFalse(eventBus.hasSubscribers("flexible", Integer.class));
+        assertFalse(eventBus.hasSubscribers("other", String.class));
+
+        assertTrue(eventBus.hasSubscribers("strict", CharSequence.class));
+        assertFalse(eventBus.hasSubscribers("strict", String.class));
     }
 
     @Test

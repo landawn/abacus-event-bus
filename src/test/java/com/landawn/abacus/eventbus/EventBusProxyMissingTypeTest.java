@@ -40,9 +40,14 @@ public class EventBusProxyMissingTypeTest extends TestBase {
     void register_whenOnlyAnUnrelatedMarkerIsMissing_keepsTheTypedCallback(Class<?>[] order) throws Exception {
         ClassLoader loader = proxyLoader();
         List<Object> events = new ArrayList<>();
-        Object proxy = Proxy.newProxyInstance(loader, loadContracts(loader, order), (p, method, args) -> {
+        Object proxy = Proxy.newProxyInstance(loader, loadContracts(loader, order), (listener, method, args) -> {
             if (method.getDeclaringClass() == Object.class) {
-                return method.invoke(this, args);
+                return switch (method.getName()) {
+                    case "equals" -> listener == args[0];
+                    case "hashCode" -> System.identityHashCode(listener);
+                    case "toString" -> "RecordingProxy@" + Integer.toHexString(System.identityHashCode(listener));
+                    default -> method.invoke(this, args);
+                };
             }
             events.add(args[0]);
             return null;
@@ -62,7 +67,8 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         Object proxy = Proxy.newProxyInstance(loader, new Class<?>[] { proxyIface }, (p, m, a) -> null);
         EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> bus.register(proxy, "id"));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy, "id"));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -71,9 +77,15 @@ public class EventBusProxyMissingTypeTest extends TestBase {
     void register_whenMissingAndRawProxyContractsMeet_rejectsNamedAndUnqualifiedRegistration(Class<?>[] order) throws Exception {
         ClassLoader loader = proxyLoader();
         Object proxy = Proxy.newProxyInstance(loader, loadContracts(loader, order), (p, m, a) -> null);
+        EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy));
-        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy, "id"));
+        TypeNotPresentException unqualified = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        assertEquals(OptionalElement.class.getName(), unqualified.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+
+        TypeNotPresentException named = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy, "id"));
+        assertEquals(OptionalElement.class.getName(), named.typeName());
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     @ParameterizedTest(name = "{0}")
@@ -82,8 +94,15 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         ClassLoader loader = proxyLoader();
         Class<?>[] contracts = loadContracts(loader, order);
         Object proxy = Proxy.newProxyInstance(loader, contracts, (p, m, a) -> null);
+        EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> EventBus.create().register(proxy), Arrays.toString(contracts));
+        TypeNotPresentException unqualified = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy), Arrays.toString(contracts));
+        assertEquals(OptionalElement.class.getName(), unqualified.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+
+        TypeNotPresentException named = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy, "id"), Arrays.toString(contracts));
+        assertEquals(OptionalElement.class.getName(), named.typeName());
+        assertEquals(0, bus.countOfSubscribers());
     }
 
     @ParameterizedTest(name = "{0}")
@@ -97,7 +116,8 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         EventBus bus = EventBus.create();
 
         // A named channel permits an erased Subscriber<Object>. A missing type must still fail.
-        assertThrows(TypeNotPresentException.class, () -> bus.register(proxy, "channel"), Arrays.toString(contracts));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy, "channel"), Arrays.toString(contracts));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -109,7 +129,8 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         Object proxy = Proxy.newProxyInstance(loader, loadContracts(loader, order), (p, m, a) -> null);
         EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -193,8 +214,7 @@ public class EventBusProxyMissingTypeTest extends TestBase {
         var collect = EventBus.class.getDeclaredMethod("typeBindings", Class.class, boolean.class, boolean.class);
         collect.setAccessible(true);
         Object bindings = collect.invoke(null, adapter, false, true);
-        var map = bindings.getClass().getDeclaredField("map");
-        map.setAccessible(true);
+        var map = accessibleField(bindings.getClass(), "map");
         return (Map<?, ?>) ((Map<?, ?>) map.get(bindings)).get(Subscriber.class);
     }
 

@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.MalformedParameterizedTypeException;
 import java.util.List;
 import java.util.Map;
 import java.util.function.Consumer;
@@ -60,6 +61,7 @@ public class EventBusClassLoaderTest extends TestBase {
     @Test
     void register_whenNestedInterfaceIsLoadedWithoutOuterClass_routesByImplementation() throws Exception {
         ClassLoader loader = fixtureLoader(null, Marker.class, MarkedHandler.class, MarkedSubscriber.class);
+        assertThrows(IncompatibleClassChangeError.class, loader.loadClass(MarkedHandler.class.getName())::getGenericInterfaces);
         assertMarkedFixturesRoute(loader);
     }
 
@@ -74,7 +76,7 @@ public class EventBusClassLoaderTest extends TestBase {
         Map<String, byte[]> definitions = fixtureDefinitions(MarkedHandler.class, MarkedSubscriber.class);
         definitions.put(Marker.class.getName(), marker.toByteArray());
         ClassLoader loader = definingLoader(null, definitions, true);
-        assertThrows(java.lang.reflect.MalformedParameterizedTypeException.class, loader.loadClass(MarkedHandler.class.getName())::getGenericInterfaces);
+        assertThrows(MalformedParameterizedTypeException.class, loader.loadClass(MarkedHandler.class.getName())::getGenericInterfaces);
         assertMarkedFixturesRoute(loader);
     }
 

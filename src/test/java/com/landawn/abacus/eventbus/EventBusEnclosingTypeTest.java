@@ -38,15 +38,15 @@ public class EventBusEnclosingTypeTest extends TestBase {
 
     @ParameterizedTest(name = "{0}")
     @MethodSource("ownerOverrides")
-    void register_whenOwnerTypeIsRebound_resolvesOverrideOnce(Subscriber<?> listener, List<?> events, String id, int ignored, int accepted, int override) {
+    void register_whenOwnerTypeIsRebound_resolvesOverrideOnce(Subscriber<?> listener, List<?> events, String id) {
         final EventBus bus = EventBus.create().register(listener);
         assertFalse(bus.hasSubscribers(null, Integer.class));
 
-        bus.post(ignored).post(id, accepted);
-        assertEquals(List.of(accepted), events);
+        bus.post(1).post(id, 2);
+        assertEquals(List.of(2), events);
 
-        bus.register(listener, "all").post("all", override);
-        assertEquals(List.of(accepted, override), events);
+        bus.register(listener, "all").post("all", 3);
+        assertEquals(List.of(2, 3), events);
     }
 
     // Raw owners and erased superclasses
@@ -317,9 +317,9 @@ public class EventBusEnclosingTypeTest extends TestBase {
         final UnboundedWildcardChild unbounded = new UnboundedWildcardChild(new BoundedWildcardOwner<>());
         final LowerWildcardChild lower = new LowerWildcardChild(new BoundedWildcardOwner<>());
 
-        return Stream.of(Arguments.of(Named.of("self-bound owner", self), self.events, "child", 1, 2, 3),
-                Arguments.of(Named.of("swapped owner", swapped), swapped.events, "swapped", 10, 20, 30),
-                Arguments.of(Named.of("unbounded wildcard", unbounded), unbounded.events, "child", 1, 2, 3),
-                Arguments.of(Named.of("lower-bounded wildcard", lower), lower.events, "child", 10, 20, 30));
+        return Stream.of(Arguments.of(Named.of("self-bound owner", self), self.events, "child"),
+                Arguments.of(Named.of("swapped owner", swapped), swapped.events, "swapped"),
+                Arguments.of(Named.of("unbounded wildcard", unbounded), unbounded.events, "child"),
+                Arguments.of(Named.of("lower-bounded wildcard", lower), lower.events, "child"));
     }
 }

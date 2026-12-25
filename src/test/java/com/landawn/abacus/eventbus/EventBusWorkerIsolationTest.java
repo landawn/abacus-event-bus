@@ -29,10 +29,9 @@ import com.landawn.abacus.util.ThreadMode;
 @Tag("unit")
 @Timeout(15)
 @ResourceLock("eventbus-shutdown-hooks")
-class EventBusWorkerIsolationTest extends TestBase {
+public class EventBusWorkerIsolationTest extends TestBase {
 
     @Test
-    @Timeout(90)
     void newDefaultWorker_whenCreatorHasHighPriority_normalizesWorkerPriority() throws Exception {
         Method factory = defaultWorkerFactory();
         AtomicReference<Thread> created = new AtomicReference<>();
@@ -69,7 +68,6 @@ class EventBusWorkerIsolationTest extends TestBase {
     }
 
     @Test
-    @Timeout(90)
     void newDefaultWorker_whenCreatedByApplicationThread_doesNotInheritRequestContext() throws Exception {
         Method factory = defaultWorkerFactory();
         InheritableThreadLocal<Object> request = new InheritableThreadLocal<>() {

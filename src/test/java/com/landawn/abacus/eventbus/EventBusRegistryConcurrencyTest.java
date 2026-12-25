@@ -10,6 +10,7 @@ import java.util.Collections;
 import java.util.List;
 import java.util.concurrent.BrokenBarrierException;
 import java.util.concurrent.Callable;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.FutureTask;
 import java.util.concurrent.TimeUnit;
@@ -21,16 +22,15 @@ import java.util.concurrent.atomic.AtomicReference;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.Timeout;
-import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.eventbus.StringSubscriberFixtures.StringSubscriber;
 
+/** Verifies {@code registryLock}-guarded registry and sticky-channel concurrency. */
 @Tag("unit")
 @Timeout(30)
-@ResourceLock("eventbus-logger")
 public class EventBusRegistryConcurrencyTest extends TestBase {
 
     @Test
@@ -107,12 +107,16 @@ public class EventBusRegistryConcurrencyTest extends TestBase {
         };
         bus.register(subscriber, "id");
 
+        CountDownLatch started = new CountDownLatch(1);
         AtomicBoolean stop = new AtomicBoolean();
+        AtomicInteger reregistrations = new AtomicInteger();
         AtomicReference<Throwable> failure = new AtomicReference<>();
         Thread registrar = new Thread(() -> {
+            started.countDown();
             try {
                 while (!stop.get()) {
                     bus.register(subscriber, "id");
+                    reregistrations.incrementAndGet();
                 }
             } catch (final Throwable e) {
                 failure.set(e);
@@ -124,9 +128,10 @@ public class EventBusRegistryConcurrencyTest extends TestBase {
         int posts = 0;
 
         try {
+            assertTrue(started.await(5, TimeUnit.SECONDS), "Registrar did not start");
             final long deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(300);
 
-            while (System.nanoTime() < deadline) {
+            while ((System.nanoTime() < deadline || reregistrations.get() == 0) && failure.get() == null) {
                 bus.post("id", "event");
                 posts++;
             }
@@ -137,6 +142,8 @@ public class EventBusRegistryConcurrencyTest extends TestBase {
         }
 
         assertNull(failure.get());
+        assertTrue(reregistrations.get() > 0, "Expected concurrent re-registrations");
+        assertTrue(posts > 0, "Expected concurrent posts");
         assertEquals(posts, received.get());
     }
 

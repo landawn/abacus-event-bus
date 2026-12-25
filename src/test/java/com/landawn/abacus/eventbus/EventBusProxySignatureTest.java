@@ -64,7 +64,8 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
     void register_whenProxyOverloadsHaveMatchingTypeArguments_detectsConflict() {
         EventBus bus = EventBus.create();
         Object proxy = recordingProxy(new ArrayList<>(), IntegerLists.class, GenericIntegerLists.class);
-        assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+        assertTrue(error.getMessage().contains("Conflicting @Subscribe"), error.getMessage());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -107,12 +108,6 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
         IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
         assertTrue(error.getMessage().contains("Conflicting @Subscribe"), error.getMessage());
         assertEquals(0, bus.countOfSubscribers());
-    }
-
-    @Test
-    void register_whenProxyInheritsRawAndParameterizedArrayCallbacks_detectsConflict() {
-        Object proxy = recordingProxy(new ArrayList<>(), UpperBoundArrays.class, RawListArrays.class);
-        assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
     }
 
     // Raw callbacks and implicit Subscriber.on handling
@@ -449,7 +444,7 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
     }
 
     private static Stream<Named<Class<?>[]>> conflictingRawCallbacks() {
-        return bothOrders(IntegerLists.class, RawLists.class);
+        return Stream.concat(bothOrders(IntegerLists.class, RawLists.class), bothOrders(UpperBoundArrays.class, RawListArrays.class));
     }
 
     private static Stream<Named<Class<?>[]>> rawSubscriberContracts() {

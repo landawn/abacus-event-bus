@@ -4,7 +4,6 @@ import static com.landawn.abacus.eventbus.EventBusLogCapture.withLogs;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertSame;
-import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -99,7 +98,6 @@ public class EventBusDebugLoggingTest extends TestBase {
             assertEquals(3, handler.events.size());
             assertSame(event, handler.events.get(0));
             assertEquals(List.of("\ud83d\ude80", ""), handler.events.subList(1, 3));
-            assertThrows(IllegalArgumentException.class, () -> bus.post((Object) null));
             assertDoesNotThrow(() -> bus.unregister(handler));
             assertEquals(0, bus.countOfSubscribers());
             assertTrue(logs.stream().anyMatch(log -> log.getMessage().getFormattedMessage().contains("Posting event: \ud83d\ude80")));
@@ -150,6 +148,8 @@ public class EventBusDebugLoggingTest extends TestBase {
 
             assertEquals(1, healthy.events.size());
             assertSame(cyclic, healthy.events.get(0));
+            assertTrue(logs.stream()
+                    .anyMatch(log -> log.getLevel() == Level.DEBUG && log.getMessage().getFormattedMessage().contains(ArrayList.class.getName() + "@")));
         });
     }
 

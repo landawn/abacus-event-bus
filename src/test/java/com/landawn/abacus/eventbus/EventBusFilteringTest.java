@@ -8,6 +8,7 @@ import java.util.concurrent.TimeUnit;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.ValueSource;
@@ -89,8 +90,31 @@ public class EventBusFilteringTest extends TestBase {
         assertEquals(List.of("Event A", "Event B", "Event A"), receivedEvents);
     }
 
+    @Test
+    void post_whenIntervalAndDeduplicationAreCombined_dropsWithinIntervalAndSuppressesEqualAfterExpiry() throws InterruptedException {
+        EventBus eventBus = EventBus.create();
+        List<String> received = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(intervalMillis = 25, deduplicate = true)
+            public void onEvent(String event) {
+                received.add(event);
+            }
+        });
+
+        eventBus.post("first").post("second");
+        assertEquals(List.of("first"), received);
+
+        TimeUnit.MILLISECONDS.sleep(40);
+        eventBus.post("first");
+        assertEquals(List.of("first"), received);
+
+        eventBus.post("second");
+        assertEquals(List.of("first", "second"), received);
+    }
+
     @ParameterizedTest
     @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
+    @ResourceLock("eventbus-logger")
     void post_whenIncomingEventEqualityThrows_keepsDeliveringLaterEvents(ThreadMode mode) {
         EventBus bus = EventBus.create("inline", Runnable::run);
         List<String> received = new ArrayList<>();

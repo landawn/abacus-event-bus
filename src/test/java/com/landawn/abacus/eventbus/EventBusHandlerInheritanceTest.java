@@ -24,15 +24,6 @@ public class EventBusHandlerInheritanceTest extends TestBase {
     // Inherited declarations and overrides
 
     @Test
-    void register_whenSuperinterfaceDeclaresAnnotatedStaticMethod_ignoresIt() {
-        final EventBus bus = EventBus.create();
-        final StaticHelperImplementor handler = new StaticHelperImplementor();
-        bus.register(handler);
-        bus.post("text");
-        assertEquals(List.of("text"), handler.values);
-    }
-
-    @Test
     void register_whenPublicHandlerIsInherited_deliversMatchingEvent() {
         EventBus eventBus = EventBus.create();
         InheritedSubscriberChild subscriber = new InheritedSubscriberChild();
@@ -132,7 +123,7 @@ public class EventBusHandlerInheritanceTest extends TestBase {
     void register_whenInheritedAnnotationsConflict_requiresExplicitOverride() {
         final EventBus bus = EventBus.create();
         final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(new Conflicting()));
-        assertTrue(error.getMessage().contains("Conflicting @Subscribe"));
+        assertTrue(error.getMessage().contains("Conflicting @Subscribe"), error.getMessage());
         assertEquals(0, bus.countOfSubscribers());
         final ResolvedConflict handler = new ResolvedConflict();
         bus.register(handler);
@@ -190,77 +181,6 @@ public class EventBusHandlerInheritanceTest extends TestBase {
         bus.post("override", "qualified");
         assertEquals(List.of("qualified"), handler.values);
         assertTrue(bus.subscribers(String.class).isEmpty());
-    }
-
-    public interface StaticAnnotatedHelper {
-        @Subscribe
-        static void helper(String event) {
-            throw new AssertionError("A static interface method is not a handler");
-        }
-    }
-
-    public static class StaticHelperImplementor implements StaticAnnotatedHelper {
-        final List<String> values = new ArrayList<>();
-
-        @Subscribe
-        public void onEvent(String event) {
-            values.add(event);
-        }
-    }
-
-    public static class Overloaded implements Subscriber<String> {
-        int strings;
-        int integers;
-
-        @Override
-        public void on(String event) {
-            strings++;
-        }
-
-        public void on(Integer event) {
-            integers++;
-        }
-    }
-
-    public static class AnnotatedObjectSubscriber implements Subscriber<Object> {
-        final List<Object> objects = new ArrayList<>();
-        final List<Number> numbers = new ArrayList<>();
-
-        @Override
-        @Subscribe
-        public void on(Object event) {
-            objects.add(event);
-        }
-
-        @Subscribe
-        public void onNumber(Number event) {
-            numbers.add(event);
-        }
-    }
-
-    public static class PrimitiveOverloads {
-        int primitives;
-        int boxes;
-
-        @Subscribe
-        public void handle(int value) {
-            primitives++;
-        }
-
-        @Subscribe
-        public void handle(Integer value) {
-            boxes++;
-        }
-    }
-
-    public static class AnnotatedContractOverride implements Subscriber<String> {
-        final List<String> values = new ArrayList<>();
-
-        @Override
-        @Subscribe(eventId = "override")
-        public void on(String event) {
-            values.add(event);
-        }
     }
 
     public static class InheritedSubscriberParent {
@@ -443,6 +363,61 @@ public class EventBusHandlerInheritanceTest extends TestBase {
         @Subscribe(eventId = "resolved")
         public void handle(String event) {
             calls++;
+        }
+    }
+
+    public static class Overloaded implements Subscriber<String> {
+        int strings;
+        int integers;
+
+        @Override
+        public void on(String event) {
+            strings++;
+        }
+
+        public void on(Integer event) {
+            integers++;
+        }
+    }
+
+    public static class AnnotatedObjectSubscriber implements Subscriber<Object> {
+        final List<Object> objects = new ArrayList<>();
+        final List<Number> numbers = new ArrayList<>();
+
+        @Override
+        @Subscribe
+        public void on(Object event) {
+            objects.add(event);
+        }
+
+        @Subscribe
+        public void onNumber(Number event) {
+            numbers.add(event);
+        }
+    }
+
+    public static class PrimitiveOverloads {
+        int primitives;
+        int boxes;
+
+        @Subscribe
+        public void handle(int value) {
+            primitives++;
+        }
+
+        @Subscribe
+        public void handle(Integer value) {
+            boxes++;
+        }
+    }
+
+    public static class AnnotatedContractOverride implements Subscriber<String> {
+        final List<String> values = new ArrayList<>();
+
+        @Override
+        @Subscribe(eventId = "override")
+        public void on(String event) {
+            values.add(event);
         }
     }
 

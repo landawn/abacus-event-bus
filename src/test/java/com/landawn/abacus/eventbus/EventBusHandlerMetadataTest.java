@@ -52,9 +52,11 @@ public class EventBusHandlerMetadataTest extends TestBase {
 
     @ParameterizedTest
     @ValueSource(classes = { NarrowFirstOrder.class, GenericFirstOrder.class })
-    void register_whenAgreeingSiblingInterfacesHaveDifferentOrder_selectsNarrowerMethod(Class<?> listenerType) throws Exception {
+    void discoverSubscriberMethods_whenAgreeingSiblingInterfacesHaveDifferentOrder_selectsNarrowerMethod(Class<?> listenerType) throws Exception {
         EventBus.SubIdentifier handler = onlyHandler(listenerType);
         assertEquals(String.class, handler.method.getParameterTypes()[0]);
+        assertEquals(String.class, handler.parameterType);
+        assertEquals("agree", handler.eventId);
     }
 
     interface AgreeingGeneric<T> {

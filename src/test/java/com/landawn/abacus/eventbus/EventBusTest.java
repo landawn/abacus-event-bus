@@ -4,9 +4,11 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
@@ -30,6 +32,7 @@ public class EventBusTest extends TestBase {
         EventBus second = EventBus.create();
         assertNotNull(first);
         assertNotNull(second);
+        assertNotSame(first, second);
 
         assertNotNull(first.identifier());
         assertNotNull(second.identifier());
@@ -40,9 +43,12 @@ public class EventBusTest extends TestBase {
 
     @Test
     void create_whenNamed_preservesIdentifierInAccessorAndString() {
-        EventBus bus = EventBus.create("myIdentifier");
-        assertEquals("myIdentifier", bus.identifier());
-        assertEquals("EventBus{identifier=myIdentifier}", bus.toString());
+        EventBus first = EventBus.create("myIdentifier");
+        EventBus second = EventBus.create("myIdentifier");
+        assertNotSame(first, second);
+        assertEquals("myIdentifier", first.identifier());
+        assertEquals("EventBus{identifier=myIdentifier}", first.toString());
+        assertEquals("myIdentifier", second.identifier());
     }
 
     @Test
@@ -55,6 +61,8 @@ public class EventBusTest extends TestBase {
 
     @Test
     void create_whenExecutorIsNull_rejectsArgument() {
-        assertThrows(IllegalArgumentException.class, () -> EventBus.create("testBus", null));
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> EventBus.create("testBus", null));
+        assertNotNull(failure.getMessage());
+        assertTrue(failure.getMessage().contains("executor"), failure.getMessage());
     }
 }

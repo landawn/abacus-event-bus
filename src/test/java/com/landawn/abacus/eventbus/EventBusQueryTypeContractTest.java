@@ -2,6 +2,7 @@ package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -11,6 +12,7 @@ import java.util.List;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.function.Executable;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
@@ -43,10 +45,14 @@ public class EventBusQueryTypeContractTest extends TestBase {
         eventBus.register(intHandler).register(numberHandler).register(strictInt);
 
         assertTrue(eventBus.hasSubscribers(int.class));
+        assertTrue(eventBus.hasSubscribers("numbers", int.class));
+        assertTrue(eventBus.hasSubscribers("strict", int.class));
+        assertTrue(eventBus.hasAnySubscribers(int.class));
         assertEquals(List.of(intHandler), eventBus.subscribers(int.class));
         assertEquals(List.of(numberHandler), eventBus.subscribers("numbers", int.class));
         assertEquals(List.of(strictInt), eventBus.subscribers("strict", int.class));
         assertFalse(eventBus.hasSubscribers(boolean.class));
+        assertFalse(eventBus.hasAnySubscribers(boolean.class));
     }
 
     @Test
@@ -78,9 +84,12 @@ public class EventBusQueryTypeContractTest extends TestBase {
         assertFalse(eventBus.hasAnySubscribers(void.class));
         assertFalse(eventBus.hasSubscribers(void.class));
         assertFalse(eventBus.hasSubscribers("all", void.class));
+        assertTrue(eventBus.subscribers(void.class).isEmpty());
         assertTrue(eventBus.subscribers("all", void.class).isEmpty());
         assertTrue(eventBus.stickyEvents(void.class).isEmpty());
+        assertTrue(eventBus.stickyEvents("all", void.class).isEmpty());
         assertFalse(eventBus.removeStickyEvents(void.class));
+        assertFalse(eventBus.removeStickyEvents("all", void.class));
         assertTrue(eventBus.removeStickyEvents(int[].class));
         assertTrue(eventBus.stickyEvents(int[].class).isEmpty());
         assertSame(boxed, eventBus.stickyEvents(Integer[].class).getFirst());
@@ -90,14 +99,14 @@ public class EventBusQueryTypeContractTest extends TestBase {
     @ValueSource(booleans = { false, true })
     void subscriberQueries_whenTypeIsNull_rejectRegardlessOfRegistryContents(boolean populated) {
         if (populated) {
-            eventBus.register(new StringSubscriber());
+            eventBus.register(new StringSubscriber()).register(new StringSubscriber(), "id");
         }
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.subscribers((Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.subscribers("id", null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.hasSubscribers(null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.hasSubscribers("id", null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.hasAnySubscribers(null));
+        assertRejectsNullEventType(() -> eventBus.subscribers((Class<?>) null));
+        assertRejectsNullEventType(() -> eventBus.subscribers("id", null));
+        assertRejectsNullEventType(() -> eventBus.hasSubscribers(null));
+        assertRejectsNullEventType(() -> eventBus.hasSubscribers("id", null));
+        assertRejectsNullEventType(() -> eventBus.hasAnySubscribers(null));
     }
 
     @Test
@@ -122,7 +131,7 @@ public class EventBusQueryTypeContractTest extends TestBase {
 
         List<Integer> unqualified = eventBus.stickyEvents(int.class);
         assertEquals(1, unqualified.size());
-        assertSame(boxed, unqualified.get(0));
+        assertSame(boxed, unqualified.getFirst());
         assertEquals(List.of(7), eventBus.stickyEvents("named", int.class));
         assertTrue(eventBus.stickyEvents(long.class).isEmpty());
     }
@@ -131,12 +140,18 @@ public class EventBusQueryTypeContractTest extends TestBase {
     @ValueSource(booleans = { false, true })
     void stickyQueries_whenTypeIsNull_rejectRegardlessOfRetainedEvents(boolean populated) {
         if (populated) {
-            eventBus.postSticky("retained");
+            eventBus.postSticky("retained").postSticky("id", "retained");
         }
 
-        assertThrows(IllegalArgumentException.class, () -> eventBus.stickyEvents((Class<Object>) null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.stickyEvents("id", (Class<Object>) null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.removeStickyEvents((Class<?>) null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.removeStickyEvents("id", null));
+        assertRejectsNullEventType(() -> eventBus.stickyEvents((Class<Object>) null));
+        assertRejectsNullEventType(() -> eventBus.stickyEvents("id", (Class<Object>) null));
+        assertRejectsNullEventType(() -> eventBus.removeStickyEvents((Class<?>) null));
+        assertRejectsNullEventType(() -> eventBus.removeStickyEvents("id", null));
+    }
+
+    private static void assertRejectsNullEventType(Executable action) {
+        IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, action);
+        assertNotNull(failure.getMessage());
+        assertTrue(failure.getMessage().contains("eventType"), failure.getMessage());
     }
 }

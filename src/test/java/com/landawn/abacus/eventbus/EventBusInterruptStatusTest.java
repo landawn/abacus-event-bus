@@ -22,8 +22,15 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.LoggerContext;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.LoggerConfig;
+import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.Timeout;
 import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.CsvSource;
@@ -36,6 +43,7 @@ import com.landawn.abacus.util.ThreadMode;
 
 /** Interrupt propagation through sticky replay, synchronous delivery, worker callbacks and failed submissions. */
 @Tag("unit")
+@Timeout(60)
 @ResourceLock("eventbus-logger")
 public class EventBusInterruptStatusTest extends TestBase {
 
@@ -217,7 +225,7 @@ public class EventBusInterruptStatusTest extends TestBase {
 
             assertTrue(finished.await(30, TimeUnit.SECONDS));
             assertFalse(interrupted.get(), "ThreadPoolExecutor clears the restored status before its next task");
-            assertFalse(Thread.currentThread().isInterrupted());
+            assertFalse(Thread.interrupted());
         } finally {
             shutdownAndAwaitTermination(executor);
         }
@@ -238,12 +246,45 @@ public class EventBusInterruptStatusTest extends TestBase {
             }
         });
         boolean interrupted;
+        OutOfMemoryError err;
         try {
-            assertThrows(OutOfMemoryError.class, () -> bus.post("event"));
+            err = assertThrows(OutOfMemoryError.class, () -> bus.post("event"));
         } finally {
             interrupted = Thread.interrupted();
         }
+        assertEquals("simulated", err.getMessage());
         assertTrue(interrupted);
+    }
+
+    @Test
+    void post_whenHandlerThrowsInterruptedException_logsBeforeRestoringInterruptStatus() {
+        withLogs(Level.ERROR, logs -> {
+            List<Boolean> interruptedDuringAppend = new ArrayList<>();
+            AbstractAppender observer = new AbstractAppender("eventbus-interrupt-observer", null, null, false, Property.EMPTY_ARRAY) {
+                @Override
+                public void append(LogEvent event) {
+                    interruptedDuringAppend.add(Thread.currentThread().isInterrupted());
+                }
+            };
+            observer.start();
+            LoggerContext context = (LoggerContext) LogManager.getContext(false);
+            LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(EventBus.class.getName());
+            loggerConfig.addAppender(observer, Level.ERROR, null);
+            context.updateLoggers();
+            boolean interrupted;
+            try {
+                EventBus bus = EventBus.create().register(new InterruptedHandler());
+                bus.post("event");
+            } finally {
+                interrupted = Thread.interrupted();
+                loggerConfig.removeAppender(observer.getName());
+                context.updateLoggers();
+                observer.stop();
+            }
+            assertEquals(List.of(false), interruptedDuringAppend, "Interrupt status must be clear while logging the failure");
+            assertTrue(interrupted, "Interrupt status must be restored after logging");
+            assertEquals(1, logs.size());
+        });
     }
 
     @ParameterizedTest(name = "callback failure={0}")
@@ -291,7 +332,7 @@ public class EventBusInterruptStatusTest extends TestBase {
     /** A blocking executor or equals() can throw it too, without declaring it, from Kotlin or a sneaky throw. */
     @ParameterizedTest(name = "replay={0}, fromEquals={1}")
     @CsvSource({ "false, false", "false, true", "true, false", "true, true" })
-    void dispatch_whenSubmissionOrEqualityIsInterrupted_restoresInterruptStatus(boolean replay, boolean fromEquals) {
+    void post_whenSubmissionOrEqualityIsInterrupted_restoresInterruptStatus(boolean replay, boolean fromEquals) {
         EventBus bus = EventBus.create("interrupted", task -> {
             if (!fromEquals) {
                 InterruptedSubscriber.throwUnchecked(new InterruptedException("submission cancelled"));

@@ -69,15 +69,15 @@ public class EventBusSnapshotContractTest extends TestBase {
         eventBus.postSticky(eventId, second);
 
         assertEquals(1, snapshot.size());
-        assertSame(first, snapshot.get(0), "Adding retained events must not update an earlier snapshot");
+        assertSame(first, snapshot.getFirst(), "Adding retained events must not update an earlier snapshot");
         snapshot.clear();
         List<String> current = explicitId ? eventBus.stickyEvents(eventId, String.class) : eventBus.stickyEvents(String.class);
         assertHaveSameElements(List.of(first, second), current);
         assertTrue(eventBus.removeStickyEvent(eventId, first));
         assertHaveSameElements(List.of(first, second), current);
-        List<String> remaining = eventBus.stickyEvents(eventId, String.class);
+        List<String> remaining = explicitId ? eventBus.stickyEvents(eventId, String.class) : eventBus.stickyEvents(String.class);
         assertEquals(1, remaining.size());
-        assertSame(second, remaining.get(0));
+        assertSame(second, remaining.getFirst());
     }
 
     enum SubscriberQuery {

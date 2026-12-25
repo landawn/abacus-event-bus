@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 
 import org.junit.jupiter.api.Tag;
@@ -17,6 +18,8 @@ import org.junit.jupiter.params.provider.CsvSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.eventbus.EventTypeFixtures.BaseEvent;
+import com.landawn.abacus.eventbus.EventTypeFixtures.SubEvent;
 import com.landawn.abacus.eventbus.StringSubscriberFixtures.StickyStringSubscriber;
 import com.landawn.abacus.eventbus.StringSubscriberFixtures.StringSubscriber;
 import com.landawn.abacus.util.ThreadMode;
@@ -47,8 +50,6 @@ public class EventBusStickyReplayTest extends TestBase {
         eventBus.register(nonSticky);
 
         assertTrue(nonSticky.receivedEvents.isEmpty());
-
-        eventBus.unregister(nonSticky);
     }
 
     @Test
@@ -71,7 +72,6 @@ public class EventBusStickyReplayTest extends TestBase {
         eventBus.register(subscriber, subscriberId);
 
         assertEquals(matches ? List.of(message) : List.of(), subscriber.receivedEvents);
-        eventBus.unregister(subscriber);
     }
 
     @Test
@@ -186,6 +186,24 @@ public class EventBusStickyReplayTest extends TestBase {
         assertTrue(List.of("first", "second").contains(stickyEvents.get(0)), stickyEvents.toString());
     }
 
+    @Test
+    void register_whenStickyHandlerUsesStrictEventType_replaysOnlyExactRuntimeType() {
+        BaseEvent base = new BaseEvent();
+        SubEvent sub = new SubEvent();
+        eventBus.postSticky(base).postSticky(sub);
+        List<BaseEvent> received = new ArrayList<>();
+        Object strictSticky = new Object() {
+            @Subscribe(sticky = true, strictEventType = true)
+            public void on(BaseEvent event) {
+                received.add(event);
+            }
+        };
+
+        eventBus.register(strictSticky);
+
+        assertEquals(List.of(base), received);
+    }
+
     // Reentrant changes while a replay is in progress
 
     @Test
@@ -289,6 +307,7 @@ public class EventBusStickyReplayTest extends TestBase {
         String second = new String("same");
         eventBus.postSticky(first).postSticky(second);
         List<String> received = new ArrayList<>();
+        AtomicBoolean removed = new AtomicBoolean();
         eventBus.register(new Object() {
             @Subscribe(sticky = true)
             public void on(String event) {
@@ -296,12 +315,13 @@ public class EventBusStickyReplayTest extends TestBase {
                 if (received.size() == 1) {
                     // Either identity can be replayed first. Reuse the other one for a new live delivery.
                     String pending = event == first ? second : first;
-                    eventBus.removeStickyEvent(pending);
+                    removed.set(eventBus.removeStickyEvent(pending));
                     eventBus.postSticky(pending);
                 }
             }
         });
 
+        assertTrue(removed.get());
         assertEquals(2, received.size());
         assertSame(received.get(0) == first ? second : first, received.get(1));
         assertEquals(2, eventBus.stickyEvents(String.class).size());
@@ -331,6 +351,7 @@ public class EventBusStickyReplayTest extends TestBase {
     void register_whenPendingEventIsPostedToAnotherChannel_leavesThisChannelReplayIntact() {
         eventBus.postSticky("id", "a").postSticky("id", "b").postSticky("id", "c");
         List<String> received = new ArrayList<>();
+        AtomicBoolean removed = new AtomicBoolean();
         eventBus.register(new Object() {
             @Subscribe(sticky = true, eventId = "id")
             public void on(String event) {
@@ -340,12 +361,13 @@ public class EventBusStickyReplayTest extends TestBase {
                     // Posting the same instance to another channel does not evict it from "id";
                     // removing and reposting it on "id" ends its old retention and delivers live once.
                     eventBus.postSticky("other", pending);
-                    eventBus.removeStickyEvent("id", pending);
+                    removed.set(eventBus.removeStickyEvent("id", pending));
                     eventBus.postSticky("id", pending);
                 }
             }
         });
 
+        assertTrue(removed.get());
         assertEquals(3, received.size());
         assertTrue(received.containsAll(List.of("a", "b", "c")));
         assertEquals(1, eventBus.stickyEvents("other", String.class).size());
@@ -381,29 +403,9 @@ public class EventBusStickyReplayTest extends TestBase {
         assertEquals(removeAll ? List.of() : List.of("kept"), eventBus.stickyEvents("other", String.class));
     }
 
-    // Retention removal after replay has begun
-
-    @Test
-    void removeStickyEvent_whenReplayIsAlreadyQueued_preservesOnlyThatDelivery() {
-        List<Runnable> queued = new ArrayList<>();
-        EventBus bus = EventBus.create("queued-replay", queued::add);
-        StickyStringSubscriber current = new StickyStringSubscriber();
-        StickyStringSubscriber later = new StickyStringSubscriber();
-        bus.postSticky("id", "value").register(current, "id", ThreadMode.THREAD_POOL_EXECUTOR);
-        assertEquals(1, queued.size());
-        assertTrue(bus.removeStickyEvent("id", "value"));
-        bus.register(later, "id", ThreadMode.THREAD_POOL_EXECUTOR);
-
-        assertTrue(current.receivedEvents.isEmpty());
-        assertEquals(1, queued.size());
-        queued.getFirst().run();
-        assertEquals(List.of("value"), current.receivedEvents);
-        assertTrue(later.receivedEvents.isEmpty());
-    }
-
     @ParameterizedTest(name = "eventId={0}")
     @ValueSource(strings = { "", "channel" })
-    void removeAllStickyEvents_whenSameEventsAreRepostedDuringReplay_skipsOriginalRetentions(String eventId) {
+    void register_whenRemoveAllAndRepostHappenDuringReplay_skipsOriginalRetentions(String eventId) {
         String first = "first";
         String second = "second";
         eventBus.postSticky(eventId, first).postSticky(eventId, second);
@@ -423,6 +425,26 @@ public class EventBusStickyReplayTest extends TestBase {
         assertEquals(3, received.size(), "One replay before removal, then one live delivery per repost");
         assertHaveSameElements(List.of(first, second), received.subList(1, 3));
         assertHaveSameElements(List.of(first, second), eventBus.stickyEvents(eventId, String.class));
+    }
+
+    // Retention removal after replay has begun
+
+    @Test
+    void removeStickyEvent_whenReplayIsAlreadyQueued_preservesOnlyThatDelivery() {
+        List<Runnable> queued = new ArrayList<>();
+        EventBus bus = EventBus.create("queued-replay", queued::add);
+        StickyStringSubscriber current = new StickyStringSubscriber();
+        StickyStringSubscriber later = new StickyStringSubscriber();
+        bus.postSticky("id", "value").register(current, "id", ThreadMode.THREAD_POOL_EXECUTOR);
+        assertEquals(1, queued.size());
+        assertTrue(bus.removeStickyEvent("id", "value"));
+        bus.register(later, "id", ThreadMode.THREAD_POOL_EXECUTOR);
+
+        assertTrue(current.receivedEvents.isEmpty());
+        assertEquals(1, queued.size());
+        queued.getFirst().run();
+        assertEquals(List.of("value"), current.receivedEvents);
+        assertTrue(later.receivedEvents.isEmpty());
     }
 
     private interface StatusListener extends Subscriber<String> {

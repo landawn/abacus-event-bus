@@ -37,7 +37,13 @@ final class EventBusJvmProbe {
         String executable = System.getProperty("os.name").startsWith("Windows") ? "java.exe" : "java";
         List<String> command = new ArrayList<>();
         command.add(javaHome.resolve("bin").resolve(executable).toString());
+        // Short-lived probe JVMs do not benefit from C2, G1, or large upfront reservations; keep native commit low on loaded hosts.
+        command.add("-Xms16m");
         command.add("-Xmx128m");
+        command.add("-XX:+UseSerialGC");
+        command.add("-XX:TieredStopAtLevel=1");
+        command.add("-XX:CICompilerCount=2");
+        command.add("-XX:ReservedCodeCacheSize=32m");
         if (recordCoverage) {
             command.addAll(jacocoAgentArguments());
         }

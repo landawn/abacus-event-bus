@@ -9,12 +9,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.parallel.ResourceLock;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
@@ -48,12 +50,6 @@ public class EventBusRoutingTest extends TestBase {
     void post_whenNoSubscriberMatches_returnsBus() {
         assertSame(eventBus, eventBus.post("orphan"));
         assertSame(eventBus, eventBus.post("unknown", "orphan"));
-    }
-
-    @Test
-    void post_whenEventIsNull_rejectsEveryOverload() {
-        assertThrows(IllegalArgumentException.class, () -> eventBus.post((Object) null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.post("id", null));
     }
 
     // Channel selection and payload identity
@@ -229,6 +225,7 @@ public class EventBusRoutingTest extends TestBase {
 
     @ParameterizedTest(name = "subscriber={0}")
     @EnumSource(SubscriberKind.class)
+    @ResourceLock("eventbus-logger")
     void post_whenSubscriberThrows_continuesHealthyDelivery(SubscriberKind kind) {
         List<String> received = new ArrayList<>();
         Object failing = kind.create(event -> {
@@ -240,6 +237,48 @@ public class EventBusRoutingTest extends TestBase {
         assertDoesNotThrow(() -> eventBus.post(kind.eventId, "first").post(kind.eventId, "second"));
 
         assertEquals(List.of("first", "second"), received);
+    }
+
+    @Test
+    void post_whenHandlerMutatesRegistryDuringDelivery_completesSnapshotAndAppliesChangeToNestedPost() {
+        List<String> lateEvents = new ArrayList<>();
+        Subscriber<String> late = lateEvents::add;
+        AtomicReference<Object> removed = new AtomicReference<>();
+        AtomicBoolean receivedAfterRemoval = new AtomicBoolean();
+        class SnapshotSubscriber {
+            final List<String> received = new ArrayList<>();
+            Object peer;
+
+            @Subscribe(eventId = "snapshot")
+            public void on(String event) {
+                received.add(event);
+                if ("outer".equals(event)) {
+                    if (removed.compareAndSet(null, peer)) {
+                        eventBus.unregister(peer).register(late, "snapshot").post("snapshot", "nested");
+                    } else if (removed.get() == this) {
+                        receivedAfterRemoval.set(true);
+                    }
+                }
+            }
+        }
+        SnapshotSubscriber first = new SnapshotSubscriber();
+        SnapshotSubscriber second = new SnapshotSubscriber();
+        first.peer = second;
+        second.peer = first;
+        eventBus.register(first).register(second);
+
+        eventBus.post("snapshot", "outer");
+
+        assertTrue(receivedAfterRemoval.get());
+        assertEquals(List.of("outer", "nested"), removed.get() == first ? second.received : first.received);
+        assertEquals(List.of("outer"), removed.get() == first ? first.received : second.received);
+        assertEquals(List.of("nested"), lateEvents);
+    }
+
+    @Test
+    void post_whenEventIsNull_rejectsEveryOverload() {
+        assertThrows(IllegalArgumentException.class, () -> eventBus.post((Object) null));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.post("id", null));
     }
 
     private record CustomEvent(String value) {

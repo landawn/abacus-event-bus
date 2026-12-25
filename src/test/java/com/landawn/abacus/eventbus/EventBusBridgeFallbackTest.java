@@ -46,7 +46,9 @@ public class EventBusBridgeFallbackTest extends TestBase {
     @Test
     void register_whenJavaBridgeCallsBoxedOverload_preservesWrapperHandler() {
         PrimitiveOverload listener = new PrimitiveOverload();
-        EventBus.create().register(listener).post(7);
+        EventBus bus = EventBus.create().register(listener);
+        assertTrue(bus.subscribers(String.class).isEmpty());
+        bus.post("ignored").post(7);
         assertEquals(List.of(7), listener.received);
     }
 
@@ -95,7 +97,8 @@ public class EventBusBridgeFallbackTest extends TestBase {
                 OverloadedText.class);
         Object listener = loader.loadClass(OverloadedText.class.getName()).getConstructor().newInstance();
         EventBus bus = EventBus.create();
-        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(DisposableEvent.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -103,15 +106,10 @@ public class EventBusBridgeFallbackTest extends TestBase {
 
     @Test
     void register_whenSuperclassMetadataIsUnavailable_recoversFromAnOverrideWithTheSameErasure() throws Exception {
-        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusBridgeFallbackTest.class, GenericParent.class, MissingParentArgument.class,
-                RecoveredParentArgument.class);
-        Object erased = loader.loadClass(MissingParentArgument.class.getName()).getConstructor().newInstance();
-        EventBus bus = EventBus.create();
-        assertThrows(TypeNotPresentException.class, () -> bus.register(erased));
-        assertEquals(0, bus.countOfSubscribers());
-
+        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusBridgeFallbackTest.class, GenericParent.class, RecoveredParentArgument.class);
         Class<?> type = loader.loadClass(RecoveredParentArgument.class.getName());
         Object listener = type.getConstructor().newInstance();
+        EventBus bus = EventBus.create();
         bus.register(listener).post("inherited", 1).post("inherited", "text");
         assertFalse(bus.hasSubscribers("inherited", String.class));
         assertEquals(List.of(1), type.getField("received").get(listener));
@@ -130,11 +128,22 @@ public class EventBusBridgeFallbackTest extends TestBase {
     }
 
     @Test
+    void register_whenSuperclassMetadataIsUnavailableAndNotOverridden_throwsTypeNotPresent() throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusBridgeFallbackTest.class, GenericParent.class, MissingParentArgument.class);
+        Object erased = loader.loadClass(MissingParentArgument.class.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create();
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(erased));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @Test
     void register_whenParentLosesTypeArgumentAndBridgeIsUnavailable_rejectsCompetingOverloads() throws Exception {
         Object listener = specializedListener(false);
         EventBus bus = EventBus.create();
 
-        assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
     }
 

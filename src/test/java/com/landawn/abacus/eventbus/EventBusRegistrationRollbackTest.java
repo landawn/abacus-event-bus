@@ -42,9 +42,7 @@ public class EventBusRegistrationRollbackTest extends TestBase {
                 throw new OutOfMemoryError("simulated");
             }
         });
-        final StringSubscriber single = new StringSubscriber();
-        final TwoChannelHandler pair = new TwoChannelHandler();
-        final Object subscriber = handlers == 1 ? single : pair;
+        final Object subscriber = handlers == 1 ? new StringSubscriber() : new TwoChannelHandler();
         final String eventId = handlers == 1 ? "first" : null;
         assertEquals("simulated", assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber, eventId)).getMessage());
         routes.set(eventBus, original);
@@ -56,10 +54,10 @@ public class EventBusRegistrationRollbackTest extends TestBase {
             assertEquals(1, eventBus.countOfSubscribers());
             assertEquals(List.of(subscriber), eventBus.allSubscribers());
             eventBus.post("first", "event").post("second", "event");
-            if (handlers == 1) {
+            if (subscriber instanceof StringSubscriber single) {
                 assertEquals(List.of("event"), single.receivedEvents);
             } else {
-                assertEquals(List.of("first:event", "second:event"), pair.received);
+                assertEquals(List.of("first:event", "second:event"), ((TwoChannelHandler) subscriber).received);
             }
         }
 
@@ -126,6 +124,31 @@ public class EventBusRegistrationRollbackTest extends TestBase {
     }
 
     @Test
+    void register_whenHandlerInsertionFailsBeforeAdd_countsSubscriberOnRetry() throws Exception {
+        final Object route = accessibleField(EventBus.class, "unqualifiedRoute").get(eventBus);
+        final Field handlers = accessibleField(route.getClass(), "handlers");
+        final Object original = handlers.get(route);
+        handlers.set(route, new LinkedHashSet<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean add(final Object handler) {
+                throw new OutOfMemoryError("simulated");
+            }
+        });
+        final StringSubscriber subscriber = new StringSubscriber();
+        assertEquals("simulated", assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber)).getMessage());
+        handlers.set(route, original);
+
+        eventBus.register(subscriber);
+
+        assertEquals(1, eventBus.countOfSubscribers());
+        assertEquals(List.of(subscriber), eventBus.allSubscribers());
+        eventBus.post("event");
+        assertEquals(List.of("event"), subscriber.receivedEvents);
+    }
+
+    @Test
     void register_whenSameRouteInsertionFailsAfterAdd_keepsPreviousFilterHistory() throws Exception {
         final List<String> received = new ArrayList<>();
         final Object subscriber = new Object() {
@@ -160,31 +183,6 @@ public class EventBusRegistrationRollbackTest extends TestBase {
         eventBus.register(subscriber).post("second").unregister(subscriber);
         assertEquals(List.of("first", "second", "second"), received);
         assertTrue(failing.isEmpty());
-    }
-
-    @Test
-    void register_whenHandlerInsertionFailsBeforeAdd_countsSubscriberOnRetry() throws Exception {
-        final Object route = accessibleField(EventBus.class, "unqualifiedRoute").get(eventBus);
-        final Field handlers = accessibleField(route.getClass(), "handlers");
-        final Object original = handlers.get(route);
-        handlers.set(route, new LinkedHashSet<>() {
-            private static final long serialVersionUID = 1L;
-
-            @Override
-            public boolean add(final Object handler) {
-                throw new OutOfMemoryError("simulated");
-            }
-        });
-        final StringSubscriber subscriber = new StringSubscriber();
-        assertEquals("simulated", assertThrows(OutOfMemoryError.class, () -> eventBus.register(subscriber)).getMessage());
-        handlers.set(route, original);
-
-        eventBus.register(subscriber);
-
-        assertEquals(1, eventBus.countOfSubscribers());
-        assertEquals(List.of(subscriber), eventBus.allSubscribers());
-        eventBus.post("event");
-        assertEquals(List.of("event"), subscriber.receivedEvents);
     }
 
     public static class TwoChannelHandler {

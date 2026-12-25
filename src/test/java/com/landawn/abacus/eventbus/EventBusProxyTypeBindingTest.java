@@ -75,7 +75,7 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
     }
 
     @ParameterizedTest(name = "{0}")
-    @MethodSource("compatibleContracts")
+    @MethodSource({ "compatibleContracts", "inheritedContracts" })
     void register_whenStringSatisfiesBothBounds_filtersByConcreteType(Class<?>[] contracts) {
         List<Object> events = new ArrayList<>();
         EventBus bus = EventBus.create().register(recordingProxy(events, contracts));
@@ -84,15 +84,6 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
         assertFalse(bus.hasSubscribers(Integer.class));
         bus.post(42).post(new StringBuilder("sb")).post("ok");
         assertEquals(List.of("ok"), events);
-    }
-
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("inheritedContracts")
-    void register_whenIntermediateInterfacesBindBothBounds_filtersByConcreteType(Class<?>[] contracts) {
-        List<Object> events = new ArrayList<>();
-        EventBus bus = EventBus.create().register(recordingProxy(events, contracts));
-        bus.post(42).post(new StringBuilder("sb")).post("hop");
-        assertEquals(List.of("hop"), events);
     }
 
     @Test
@@ -112,27 +103,12 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
     }
 
     @ParameterizedTest(name = "{0}")
-    @MethodSource("incompatibleContracts")
+    @MethodSource({ "incompatibleContracts", "conflictingHandlerArguments", "conflictingRawContracts" })
     void register_whenProxyContractsDisagreeOnEventType_rejectsRegistration(Class<?>[] contracts) {
-        Object proxy = recordingProxy(new ArrayList<>(), contracts);
-        assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(proxy));
-    }
-
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("conflictingHandlerArguments")
-    void register_whenProxyDisagreesOnBothTypeParameters_rejectsConflictingEventType(Class<?>[] contracts) {
-        Object proxy = recordingProxy(new ArrayList<>(), contracts);
         EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
-        assertEquals(0, bus.countOfSubscribers());
-    }
-
-    /** The raw TaggedNumberListener still inherits the concrete Number argument from DirectNumberListener. */
-    @ParameterizedTest(name = "{0}")
-    @MethodSource("conflictingRawContracts")
-    void register_whenProxyReachesNonGenericInterfaceThroughRawSibling_rejectsConflictingEventType(Class<?>[] contracts) {
-        EventBus bus = EventBus.create();
-        assertThrows(IllegalArgumentException.class, () -> bus.register(recordingProxy(new ArrayList<>(), contracts)));
+        Object proxy = recordingProxy(new ArrayList<>(), contracts);
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+        assertTrue(error.getMessage().contains("Conflicting"), error.getMessage());
         assertEquals(0, bus.countOfSubscribers());
     }
 
@@ -328,6 +304,7 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
         return bothOrders(TwoParamIntegerEvent.class, TwoParamInt.class);
     }
 
+    /** The raw TaggedNumberListener still inherits the concrete Number argument from DirectNumberListener. */
     private static Stream<Named<Class<?>[]>> conflictingRawContracts() {
         // DirectNumberListener is already inherited. Listing it explicitly must not change the outcome.
         return Stream.concat(bothOrders(TaggedNumberListener.class, DirectIntegerListener.class),
