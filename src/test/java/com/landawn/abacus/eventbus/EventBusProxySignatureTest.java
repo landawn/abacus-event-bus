@@ -1,12 +1,19 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
+import java.util.Collection;
 import java.util.List;
+import java.util.Map;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Named;
@@ -15,6 +22,9 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.util.ThreadMode;
 
@@ -218,6 +228,98 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
         assertEquals(List.of(List.of(value)), events);
     }
 
+    @Test
+    void register_whenAdapterInheritsRawGenericInterface_erasesRawMembersAndDetectsConflicts() {
+        List<Object> lambdaEvents = new ArrayList<>();
+        CompositeRawBatch lambda = lambdaEvents::add;
+        EventBus bus = EventBus.create().register(lambda);
+        assertFalse(bus.hasSubscribers(null, List.class));
+        bus.post(List.of("ignored")).post("batch", List.of(1));
+        bus.register(lambda, "all").post("all", List.of(2));
+        assertEquals(List.of(List.of(1), List.of(2)), lambdaEvents);
+
+        List<Object> proxyEvents = new ArrayList<>();
+        Object proxy = recordingProxy(proxyEvents, CompositeRawBatch.class);
+        EventBus proxyBus = EventBus.create().register(proxy);
+        assertFalse(proxyBus.hasSubscribers(null, List.class));
+        proxyBus.post(List.of("ignored")).post("batch", List.of(3));
+        proxyBus.register(proxy, "all").post("all", List.of(4));
+        assertEquals(List.of(List.of(3), List.of(4)), proxyEvents);
+
+        ConflictingRawBatch conflictingLambda = list -> {
+        };
+        IllegalArgumentException lambdaError = assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(conflictingLambda));
+        assertTrue(lambdaError.getMessage().contains("Conflicting @Subscribe"), lambdaError.getMessage());
+
+        Object conflictingProxy = recordingProxy(new ArrayList<>(), ConflictingRawBatch.class);
+        IllegalArgumentException proxyError = assertThrows(IllegalArgumentException.class, () -> EventBus.create().register(conflictingProxy));
+        assertTrue(proxyError.getMessage().contains("Conflicting @Subscribe"), proxyError.getMessage());
+    }
+
+    @Test
+    void register_whenTwoRawPathsReachBatchBase_usesOnlyAnnotatedCallback() {
+        List<Object> events = new ArrayList<>();
+        DiamondBatch listener = events::add;
+        for (Object adapter : List.of(listener, recordingProxy(events, DiamondBatch.class))) {
+            EventBus bus = EventBus.create().register(adapter);
+            assertFalse(bus.hasSubscribers(List.class));
+            bus.post("batch", List.of(1)).register(adapter, "all").post("all", List.of(2));
+            assertEquals(List.of(List.of(1), List.of(2)), events);
+            events.clear();
+        }
+    }
+
+    @Test
+    void register_whenProxyInterfaceOmitsOuterBridgeInChain_followsBridgeChain() throws Exception {
+        // ECJ omits the repeated on(Object) bridge on OverridingListSub, leaving only CollectionMid.on(Object) -> on(Collection) -> on(List).
+        Map<String, byte[]> defs = fixtureDefinitions(EventBusProxySignatureTest.class, CollectionMid.class, OverridingListSub.class, IntegerLists.class);
+        defs.put(OverridingListSub.class.getName(), rewriteFixture(OverridingListSub.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if ((access & Opcodes.ACC_BRIDGE) != 0 && name.equals("on") && descriptor.equals("(Ljava/lang/Object;)V")) {
+                    return null;
+                }
+                return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        }));
+        ClassLoader loader = definingLoader(null, defs, true);
+        Class<?> sub = loader.loadClass(OverridingListSub.class.getName());
+        Class<?> ints = loader.loadClass(IntegerLists.class.getName());
+        List<Object> events = new ArrayList<>();
+        Object proxy = Proxy.newProxyInstance(loader, new Class<?>[] { sub, ints }, (self, method, args) -> {
+            if (method.getDeclaringClass() == Object.class) {
+                return method.invoke(this, args);
+            }
+            events.add(args[0]);
+            return null;
+        });
+
+        EventBus bus = EventBus.create().register(proxy);
+        assertFalse(bus.hasSubscribers(null, List.class));
+        bus.post(List.of("ignored")).post("ints", List.of(1));
+        bus.register(proxy, "all").post("all", List.of(2));
+        assertEquals(List.of(List.of(1), List.of(2)), events);
+    }
+
+    @ParameterizedTest
+    @MethodSource("equivalentTextContracts")
+    void register_whenProxyInterfacesHaveEqualOrIncomparableErasedTypes_selectsDeterministicallyInAnyOrder(Class<?> left, Class<?> right) throws Exception {
+        // For equal erased signatures, JDK Proxy passes its foremost interface's Method to the InvocationHandler,
+        // but EventBus must still select the same SubIdentifier.method deterministically (critical for JPMS access).
+        Object proxyAB = recordingProxy(new ArrayList<>(), left, right);
+        Object proxyBA = recordingProxy(new ArrayList<>(), right, left);
+        EventBus busAB = EventBus.create().register(proxyAB);
+        EventBus busBA = EventBus.create().register(proxyBA);
+        Method resolveAll = EventBus.class.getDeclaredMethod("resolveAllHandlers");
+        resolveAll.setAccessible(true);
+        EventBus.SubIdentifier[] handlersAB = (EventBus.SubIdentifier[]) resolveAll.invoke(busAB);
+        EventBus.SubIdentifier[] handlersBA = (EventBus.SubIdentifier[]) resolveAll.invoke(busBA);
+        assertEquals(1, handlersAB.length);
+        assertEquals(1, handlersBA.length);
+        assertEquals(String.class, handlersAB[0].parameterType);
+        assertEquals(handlersAB[0].method, handlersBA[0].method, "Selected handler Method must not depend on interface array order");
+    }
+
     interface ObjectCallback {
         @Subscribe(eventId = "object")
         void on(Object event);
@@ -413,6 +515,72 @@ public class EventBusProxySignatureTest extends ProxySubscriberFixtures {
     interface RightFBounded extends RootFBounded {
         @Override
         <V extends Comparable<V>> void on(List<V> event);
+    }
+
+    interface BatchBase<X> {
+        @Subscribe(eventId = "batch")
+        void on(List<X> event);
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface CompositeRawBatch extends BatchBase, Subscriber<List<Integer>> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface LeftBatch extends BatchBase {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RightBatch extends BatchBase {
+    }
+
+    interface DiamondBatch extends LeftBatch, RightBatch, Subscriber<List<Integer>> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface ConflictingRawBatch extends BatchBase, GenericListener<List<Integer>> {
+    }
+
+    public interface CollectionMid<C extends Collection<?>> extends Subscriber<C> {
+        @Override
+        default void on(C event) {
+        }
+    }
+
+    public interface OverridingListSub extends CollectionMid<List<String>> {
+        @Override
+        default void on(List<String> event) {
+        }
+    }
+
+    interface AlphaText {
+        @Subscribe
+        void on(String event);
+    }
+
+    interface BetaText {
+        @Subscribe
+        void on(String event);
+    }
+
+    interface CharSequenceHandler<T extends CharSequence> {
+        @Subscribe
+        void on(T value);
+    }
+
+    interface SerializableHandler<T extends java.io.Serializable> {
+        @Subscribe
+        void on(T value);
+    }
+
+    interface TextSequence extends CharSequenceHandler<String> {
+    }
+
+    interface SerializableText extends SerializableHandler<String> {
+    }
+
+    private static Stream<Arguments> equivalentTextContracts() {
+        return Stream.of(Arguments.of(AlphaText.class, BetaText.class), Arguments.of(TextSequence.class, SerializableText.class));
     }
 
     private static Stream<Named<Class<?>[]>> sharedErasure() {

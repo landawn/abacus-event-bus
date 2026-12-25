@@ -8,6 +8,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
@@ -102,6 +103,56 @@ public class EventBusMissingBoundTest extends TestBase {
         TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(inherited, "id"));
         assertEquals(expectedMissingTypeName(missing), failure.typeName());
         assertEquals(0, bus.countOfSubscribers());
+    }
+
+    /** An upper-bounded wildcard still intersects with T's unloadable bounds and must not drop Number & OptionalInterface. */
+    @ParameterizedTest(name = "missing {0}")
+    @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
+    void register_whenUpperBoundedWildcardOwnerHasMissingBound_throwsTypeNotPresent(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusMissingBoundTest.class, SubscriberFixtures.class, OptionalInterface.class, IntersectionOwner.class,
+                IntersectionOwner.Indirect.class, UpperWildcardHandler.class, Relay.class);
+        Object inherited = loader.loadClass(UpperWildcardHandler.class.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create();
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(inherited, "id"));
+        assertEquals(expectedMissingTypeName(missing), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @ParameterizedTest(name = "missing {0}")
+    @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
+    void register_whenDirectWildcardOwnerLosesBound_keepsWildcardAndDescriptor(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusMissingBoundTest.class, SubscriberFixtures.class, OptionalInterface.class, IntersectionOwner.class,
+                IntersectionOwner.Direct.class, DirectDecimalHandler.class, DirectComparableHandler.class);
+        EventRecorder decimal = (EventRecorder) loader.loadClass(DirectDecimalHandler.class.getName()).getConstructor().newInstance();
+        EventRecorder comparable = (EventRecorder) loader.loadClass(DirectComparableHandler.class.getName()).getConstructor().newInstance();
+        EventBus bus = EventBus.create().register(decimal).register(comparable);
+        assertEquals(List.of(comparable), bus.subscribers(Integer.class));
+        assertTrue(bus.subscribers(AtomicInteger.class).isEmpty());
+        assertTrue(bus.subscribers(String.class).isEmpty());
+        assertEquals(List.of(comparable), bus.subscribers("array", Integer[].class));
+        assertTrue(bus.subscribers("array", String[].class).isEmpty());
+        assertTrue(bus.subscribers("array", AtomicInteger[].class).isEmpty());
+        assertEquals(2, bus.subscribers("array", BigDecimal[].class).size());
+        bus.post(1).post("text").post(new AtomicInteger(2)).post(BigDecimal.TEN);
+        assertEquals(List.of(BigDecimal.TEN), decimal.received);
+        assertEquals(List.of(1, BigDecimal.TEN), comparable.received);
+    }
+
+    /** Both the concrete bridge target and a bounded default method retain the owner's known wildcard. */
+    @ParameterizedTest(name = "missing {0}")
+    @ValueSource(classes = { MissingRoot.class, OptionalInterface.class })
+    void register_whenSubscriberRecoversWildcardOwnerBound_keepsNarrowerUpperBound(Class<?> missing) throws Exception {
+        ClassLoader loader = fixtureLoader(missing, EventBusMissingBoundTest.class, SubscriberFixtures.class, OptionalInterface.class, IntersectionOwner.class,
+                IntersectionOwner.DirectSubscriber.class, IntersectionOwner.InheritedSubscriber.class, NumericSubscriber.class, DirectDecimalSubscriber.class,
+                InheritedDecimalSubscriber.class);
+        for (Class<?> fixture : List.of(DirectDecimalSubscriber.class, InheritedDecimalSubscriber.class)) {
+            EventRecorder listener = (EventRecorder) loader.loadClass(fixture.getName()).getConstructor().newInstance();
+            EventBus bus = EventBus.create().register(listener);
+            assertTrue(bus.subscribers(Integer.class).isEmpty(), fixture.getName());
+            assertEquals(List.of(listener), bus.subscribers(BigDecimal.class));
+            bus.post(1).post(BigDecimal.TEN);
+            assertEquals(List.of(BigDecimal.TEN), listener.received);
+        }
     }
 
     public static class IntersectionSubscriber<T extends Number & OptionalInterface> implements Subscriber<T> {
@@ -246,6 +297,21 @@ public class EventBusMissingBoundTest extends TestBase {
             public void on(T event) {
                 received.add(event);
             }
+
+            @Subscribe(eventId = "array")
+            public void onArray(T[] events) {
+                received.add(events);
+            }
+        }
+
+        public class DirectSubscriber extends EventRecorder implements Subscriber<T> {
+            @Override
+            public void on(T event) {
+                received.add(event);
+            }
+        }
+
+        public class InheritedSubscriber extends EventRecorder implements NumericSubscriber<T> {
         }
     }
 
@@ -258,6 +324,41 @@ public class EventBusMissingBoundTest extends TestBase {
     public static class DirectWildcardHandler extends IntersectionOwner<?>.Direct {
         public DirectWildcardHandler() {
             new IntersectionOwner<>().super();
+        }
+    }
+
+    public static class UpperWildcardHandler extends IntersectionOwner<? extends Comparable<?>>.Indirect {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        public UpperWildcardHandler() {
+            ((IntersectionOwner) new IntersectionOwner<>()).super();
+        }
+    }
+
+    public static class DirectDecimalHandler extends IntersectionOwner<? extends BigDecimal>.Direct {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        public DirectDecimalHandler() {
+            ((IntersectionOwner) new IntersectionOwner<>()).super();
+        }
+    }
+
+    public static class DirectComparableHandler extends IntersectionOwner<? extends Comparable<?>>.Direct {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        public DirectComparableHandler() {
+            ((IntersectionOwner) new IntersectionOwner<>()).super();
+        }
+    }
+
+    public static class DirectDecimalSubscriber extends IntersectionOwner<? extends BigDecimal>.DirectSubscriber {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        public DirectDecimalSubscriber() {
+            ((IntersectionOwner) new IntersectionOwner<>()).super();
+        }
+    }
+
+    public static class InheritedDecimalSubscriber extends IntersectionOwner<? extends BigDecimal>.InheritedSubscriber {
+        @SuppressWarnings({ "rawtypes", "unchecked" })
+        public InheritedDecimalSubscriber() {
+            ((IntersectionOwner) new IntersectionOwner<>()).super();
         }
     }
 

@@ -1,11 +1,16 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.function.Function;
 import java.util.stream.Stream;
 
@@ -15,6 +20,8 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.TestBase;
 
@@ -45,6 +52,81 @@ public class EventBusEnclosingTypeTest extends TestBase {
         bus.post(1).post(id, 2);
         assertEquals(List.of(2), events);
 
+        bus.register(listener, "all").post("all", 3);
+        assertEquals(List.of(2, 3), events);
+    }
+
+    @Test
+    void register_whenOwnerVariableIsReboundToNarrowerVariable_doesNotDoubleSubstitute() {
+        final ShiftOwner<Integer, BigDecimal>.Shifted shifted = new ShiftOwner<Integer, BigDecimal>().new Shifted(new ShiftOwner<>());
+        final EventBus bus = EventBus.create().register(shifted);
+
+        assertFalse(bus.hasSubscribers(null, Integer.class));
+        bus.post(1).post("child", 2);
+        assertEquals(List.of(2), shifted.events);
+
+        bus.register(shifted, "all").post("all", 3);
+        assertEquals(List.of(2, 3), shifted.events);
+
+        final ShiftOwner<Integer, BigDecimal>.ShiftedArray shiftedArray = new ShiftOwner<Integer, BigDecimal>().new ShiftedArray(new ShiftOwner<>());
+        final EventBus arrayBus = EventBus.create().register(shiftedArray);
+        final Integer[] payload = { 4 };
+        assertFalse(arrayBus.hasSubscribers(null, Integer[].class));
+        arrayBus.post(payload).post("child-array", payload);
+        assertEquals(List.of((Object) payload), shiftedArray.events);
+        arrayBus.register(shiftedArray, "all").post("all", payload);
+        assertEquals(List.of((Object) payload, (Object) payload), shiftedArray.events);
+    }
+
+    @Test
+    void register_whenWildcardCapturesClassAgainstInterfaceBound_erasesToClass() {
+        final NumberComparableSub sub = new NumberComparableSub(new ComparableOwner<>());
+        final EventBus bus = EventBus.create().register(sub);
+
+        assertFalse(bus.hasSubscribers(null, Integer.class));
+        bus.post(1).post("child", 2);
+        assertEquals(List.of(2), sub.events);
+
+        bus.register(sub, "all").post("all", 3);
+        assertEquals(List.of(2, 3), sub.events);
+    }
+
+    /** Revisiting a parameterized interface with an omitted self-binding after a raw superclass path must not store null. */
+    @Test
+    void register_whenLocalClassRevisitsSelfBoundInterfaceAfterRawPath_resolvesOverrideOnce() throws Exception {
+        final List<Object> events = new ArrayList<>();
+        final SelfBoundInterface<String, Integer> owner = event -> {
+        };
+        final Object sample = owner.localListener(events);
+        final Class<?> localClass = sample.getClass();
+        final Class<?> rawHolderClass = localClass.getSuperclass();
+        final Class<?> localMidClass = rawHolderClass.getSuperclass();
+
+        // Model RawHolder gaining a type parameter <X> after Local was compiled, making Local's superclass raw
+        // while Local still implements SelfBoundInterface<String, A> directly.
+        final Map<String, byte[]> definitions = fixtureDefinitions(EventBusEnclosingTypeTest.class, SelfBoundInterface.class, localMidClass, rawHolderClass,
+                localClass);
+        definitions.put(localClass.getName(), rewriteFixture(localClass, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                assertTrue(signature.contains("<Ljava/lang/String;>;"), signature);
+                super.visit(version, access, name, signature.replaceFirst("<Ljava/lang/String;>;", ";"), superName, interfaces);
+            }
+        }));
+        final ClassLoader loader = definingLoader(null, definitions, true);
+        final Class<?> reloadedInterface = loader.loadClass(SelfBoundInterface.class.getName());
+        final Object reloadedOwner = java.lang.reflect.Proxy.newProxyInstance(loader, new Class<?>[] { reloadedInterface }, (self, method, args) -> {
+            if ("localListener".equals(method.getName())) {
+                return java.lang.reflect.InvocationHandler.invokeDefault(self, method, args);
+            }
+            return null;
+        });
+        final Object listener = reloadedInterface.getMethod("localListener", List.class).invoke(reloadedOwner, events);
+
+        final EventBus bus = EventBus.create().register(listener);
+        assertFalse(bus.hasSubscribers(null, Integer.class));
+        bus.post(1).post("local", 2);
+        assertEquals(List.of(2), events);
         bus.register(listener, "all").post("all", 3);
         assertEquals(List.of(2, 3), events);
     }
@@ -232,6 +314,89 @@ public class EventBusEnclosingTypeTest extends TestBase {
         @Subscribe(eventId = "child")
         public void on(final Number event) {
             events.add(event);
+        }
+    }
+
+    public static class ShiftOwner<A extends Number, B extends BigDecimal> {
+        public class Base<T> implements Subscriber<T> {
+            final List<Object> events = new ArrayList<>();
+
+            @Override
+            public void on(final T event) {
+                events.add(event);
+            }
+        }
+
+        public class Shifted extends ShiftOwner<B, B>.Base<A> {
+            Shifted(final ShiftOwner<B, B> owner) {
+                owner.super();
+            }
+
+            @Override
+            @Subscribe(eventId = "child")
+            public void on(final A event) {
+                super.on(event);
+            }
+        }
+
+        public class ArrayBase<T> implements Subscriber<T[]> {
+            final List<Object> events = new ArrayList<>();
+
+            @Override
+            public void on(final T[] event) {
+                events.add(event);
+            }
+        }
+
+        public class ShiftedArray extends ShiftOwner<B, B>.ArrayBase<A> {
+            ShiftedArray(final ShiftOwner<B, B> owner) {
+                owner.super();
+            }
+
+            @Override
+            @Subscribe(eventId = "child-array")
+            public void on(final A[] event) {
+                super.on(event);
+            }
+        }
+    }
+
+    public static class ComparableOwner<T extends Comparable<?>> {
+        public abstract class Base implements Subscriber<T> {
+            final List<Object> events = new ArrayList<>();
+        }
+    }
+
+    public static final class NumberComparableSub extends ComparableOwner<? extends Number>.Base {
+        NumberComparableSub(final ComparableOwner<? extends Number> owner) {
+            owner.super();
+        }
+
+        @Override
+        @Subscribe(eventId = "child")
+        public void on(final Number event) {
+            events.add(event);
+        }
+    }
+
+    public interface SelfBoundInterface<B, A extends Number> extends Subscriber<A> {
+        default Object localListener(final List<Object> events) {
+            class LocalMid implements SelfBoundInterface<String, A> {
+                @Override
+                public void on(final A event) {
+                    events.add("mid:" + event);
+                }
+            }
+            class RawHolder<X> extends LocalMid {
+            }
+            class Local extends RawHolder<String> implements SelfBoundInterface<String, A> {
+                @Override
+                @Subscribe(eventId = "local")
+                public void on(final A event) {
+                    events.add(event);
+                }
+            }
+            return new Local();
         }
     }
 

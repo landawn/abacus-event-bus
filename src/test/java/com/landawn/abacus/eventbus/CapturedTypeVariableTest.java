@@ -14,6 +14,7 @@ import java.util.function.Consumer;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 import org.objectweb.asm.Type;
 
@@ -59,6 +60,21 @@ public class CapturedTypeVariableTest extends TestBase {
         byte[] bytes = rewriteFixture(ClassScope.class, writer -> writer);
         byte[] unrelated = rewriteFixture(Owner.class, writer -> writer);
         Class<?> listener = defineWithResource(Type.getInternalName(ClassScope.class), bytes, unrelated);
+
+        assertTrue(CapturedTypeVariable.isLostBy(listener.getMethod("on", Number.class)));
+    }
+
+    @Test
+    void isLostBy_whenSameNameClassFileOmitsMethod_failsClosed() throws Exception {
+        // A stale same-name .class resource missing the declared handler method must fail closed instead of treating it as non-generic.
+        byte[] actual = rewriteFixture(ClassScope.class, writer -> writer);
+        byte[] withoutMethod = rewriteFixture(ClassScope.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                return name.equals("on") ? null : super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        });
+        Class<?> listener = defineWithResource(Type.getInternalName(ClassScope.class), actual, withoutMethod);
 
         assertTrue(CapturedTypeVariable.isLostBy(listener.getMethod("on", Number.class)));
     }

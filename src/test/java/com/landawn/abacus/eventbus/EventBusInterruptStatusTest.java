@@ -26,6 +26,7 @@ import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.core.LogEvent;
 import org.apache.logging.log4j.core.LoggerContext;
 import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.appender.AppenderLoggingException;
 import org.apache.logging.log4j.core.config.LoggerConfig;
 import org.apache.logging.log4j.core.config.Property;
 import org.junit.jupiter.api.Tag;
@@ -283,6 +284,39 @@ public class EventBusInterruptStatusTest extends TestBase {
             }
             assertEquals(List.of(false), interruptedDuringAppend, "Interrupt status must be clear while logging the failure");
             assertTrue(interrupted, "Interrupt status must be restored after logging");
+            assertEquals(1, logs.size());
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
+    void post_whenInterruptedHandlerLoggingThrows_propagatesWithoutLoggingWhileInterrupted(ThreadMode mode) {
+        withLogs(Level.ERROR, logs -> {
+            List<Boolean> interruptedDuringAppend = new ArrayList<>();
+            AbstractAppender failing = new AbstractAppender("eventbus-failing-interrupt-observer", null, null, false, Property.EMPTY_ARRAY) {
+                @Override
+                public void append(LogEvent event) {
+                    interruptedDuringAppend.add(Thread.currentThread().isInterrupted());
+                    throw new IllegalStateException("appender failure");
+                }
+            };
+            failing.start();
+            LoggerContext context = (LoggerContext) LogManager.getContext(false);
+            LoggerConfig loggerConfig = context.getConfiguration().getLoggerConfig(EventBus.class.getName());
+            loggerConfig.addAppender(failing, Level.ERROR, null);
+            context.updateLoggers();
+            boolean interrupted;
+            try {
+                EventBus bus = EventBus.create("inline", Runnable::run).register(new InterruptedHandler(), mode);
+                assertThrows(AppenderLoggingException.class, () -> bus.post("event"));
+            } finally {
+                interrupted = Thread.interrupted();
+                loggerConfig.removeAppender(failing.getName());
+                context.updateLoggers();
+                failing.stop();
+            }
+            assertEquals(List.of(false), interruptedDuringAppend, "Logging must run once with interrupt status clear, never re-logged while interrupted");
+            assertTrue(interrupted, "Interrupt status must still be restored after the logging failure");
             assertEquals(1, logs.size());
         });
     }

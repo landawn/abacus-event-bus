@@ -1,5 +1,8 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -7,6 +10,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Stream;
 
@@ -16,8 +20,13 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.eventbus.SubscriberFixtures.EventRecorder;
+import com.landawn.abacus.eventbus.SubscriberFixtures.OptionalElement;
 
 /** Distinguishes generic overrides from independent overloads, including visibility bridges. */
 @Tag("unit")
@@ -106,6 +115,41 @@ public class EventBusRawTypeTest extends TestBase {
         assertEquals(List.of(number, text), subscriber.values);
     }
 
+    @Test
+    void register_whenRawDerivedOverrideHasDegradedSuperclass_throwsTypeNotPresent() throws Exception {
+        // Model a separately compiled or JVM-language raw-derived override whose erased on(Object) carries generic signature (TU;)V.
+        Map<String, byte[]> definitions = fixtureDefinitions(EventBusRawTypeTest.class, SubscriberFixtures.class, EventRecorder.class,
+                DegradedGenericBase.class, DegradedIntMid.class, DegradedRawMid.class, DegradedRawLeaf.class);
+        definitions.put(DegradedRawMid.class.getName(), rewriteFixture(DegradedRawMid.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if (name.equals("on") && descriptor.equals("(Ljava/lang/Object;)V")) {
+                    signature = "(TU;)V";
+                }
+                return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        }));
+        ClassLoader loader = definingLoader(OptionalElement.class, definitions, true);
+        Object listener = loader.loadClass(DegradedRawLeaf.class.getName()).getConstructor().newInstance();
+
+        EventBus bus = EventBus.create();
+        TypeNotPresentException failure = assertThrows(TypeNotPresentException.class, () -> bus.register(listener));
+        assertEquals(OptionalElement.class.getName(), failure.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @Test
+    void register_whenRawSuperinterfaceIsImplementedByUnrelatedSuperclass_widensToObject() {
+        final RawSubWithBase subscriber = new RawSubWithBase();
+        final EventBus bus = EventBus.create();
+
+        assertThrows(IllegalArgumentException.class, () -> bus.register(subscriber));
+        assertEquals(0, bus.countOfSubscribers());
+
+        bus.register(subscriber, "raw").post("raw", 42).post("raw", "hello");
+        assertEquals(List.of(42, "hello"), subscriber.values);
+    }
+
     public static class GenericHandlerBase<T> {
         final List<String> values = new ArrayList<>();
 
@@ -113,6 +157,33 @@ public class EventBusRawTypeTest extends TestBase {
         public void handle(T event) {
             values.add("base:" + event);
         }
+    }
+
+    @Test
+    void register_whenTwoRawPathsMeet_preservesObjectOverrideInEitherOrder() {
+        for (ObjectBase listener : List.of(new RawNumberFirst(), new RawSubscriberFirst())) {
+            EventBus bus = EventBus.create();
+            assertThrows(IllegalArgumentException.class, () -> bus.register(listener));
+            bus.register(listener, "raw").post("raw", "text").post("raw", 5);
+            assertEquals(List.of("text", 5), listener.values);
+        }
+    }
+
+    interface Numbers<X> extends Subscriber<Number> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawNumbers extends Numbers {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawSubscriber extends Subscriber {
+    }
+
+    static class RawNumberFirst extends ObjectBase implements RawNumbers, RawSubscriber {
+    }
+
+    static class RawSubscriberFirst extends ObjectBase implements RawSubscriber, RawNumbers {
     }
 
     public static class StringHandlerMiddle<X> extends GenericHandlerBase<String> {
@@ -316,6 +387,42 @@ public class EventBusRawTypeTest extends TestBase {
 
     @SuppressWarnings({ "rawtypes", "unchecked" })
     public static class RawMethodHandler extends GenericMethodBase implements Subscriber<Number> {
+    }
+
+    public static class DegradedGenericBase<T> extends EventRecorder {
+        @Subscribe
+        public void on(T event) {
+            received.add("base:" + event);
+        }
+    }
+
+    public static class DegradedIntMid<X> extends DegradedGenericBase<Integer> {
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class DegradedRawMid<U, M> extends DegradedIntMid {
+        @Override
+        public void on(Object event) {
+            received.add(event);
+        }
+    }
+
+    public static class DegradedRawLeaf extends DegradedRawMid<Number, OptionalElement> {
+    }
+
+    public static class ObjectBase {
+        final List<Object> values = new ArrayList<>();
+
+        public void on(final Object event) {
+            values.add(event);
+        }
+    }
+
+    public interface StringSubInterfaceMid<X> extends Subscriber<String> {
+    }
+
+    @SuppressWarnings({ "rawtypes", "unchecked" })
+    public static class RawSubWithBase extends ObjectBase implements StringSubInterfaceMid {
     }
 
     private static Stream<Arguments> namedOverrides() {

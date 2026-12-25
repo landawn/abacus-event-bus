@@ -93,6 +93,17 @@ public class EventBusThreadGroupTest extends TestBase {
     }
 
     @Test
+    void topLevelThreadGroup_whenCallerIsInLowPrioritySiblingOfMain_returnsMainGroup() throws Exception {
+        ThreadGroup system = Thread.currentThread().getThreadGroup();
+        while (system.getParent() != null) {
+            system = system.getParent();
+        }
+        ThreadGroup lowPriority = new ThreadGroup(system, "eventbus-low-priority");
+        lowPriority.setMaxPriority(Thread.MIN_PRIORITY);
+        assertUsesMainGroup(lowPriority);
+    }
+
+    @Test
     void regularChildGroup_whenManyGroupsPrecedeMain_stillPrefersMain() throws Exception {
         ThreadGroup root = new ThreadGroup("root");
         // Retain all children so a partial enumeration cannot appear complete after GC.
@@ -120,8 +131,18 @@ public class EventBusThreadGroupTest extends TestBase {
         // A plain group with this name is distinct from the JDK's synthetic group of virtual threads.
         ThreadGroup normalPriority = new ThreadGroup(root, "VirtualThreads");
         assertSame(normalPriority, regularChildGroup(root));
+
+        // Even a group named "main" must yield to a normal-priority sibling when its maxPriority is lowered.
+        ThreadGroup lowMainRoot = new ThreadGroup("low-main-root");
+        ThreadGroup lowMain = new ThreadGroup(lowMainRoot, "main");
+        lowMain.setMaxPriority(Thread.MIN_PRIORITY);
+        ThreadGroup normalSibling = new ThreadGroup(lowMainRoot, "normal");
+        assertSame(normalSibling, regularChildGroup(lowMainRoot));
+
         Reference.reachabilityFence(lowPriority);
         Reference.reachabilityFence(application);
+        Reference.reachabilityFence(lowMain);
+        Reference.reachabilityFence(normalSibling);
     }
 
     @Test

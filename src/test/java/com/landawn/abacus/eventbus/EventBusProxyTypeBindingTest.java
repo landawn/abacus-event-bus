@@ -1,12 +1,17 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureLoader;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
+import java.lang.reflect.Proxy;
+import java.lang.reflect.Type;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Named;
@@ -14,6 +19,8 @@ import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.MethodSource;
+
+import com.landawn.abacus.eventbus.SubscriberFixtures.OptionalInterface;
 
 /** Type constraints collected across independent proxy interfaces and their generic ancestors. */
 @Tag("unit")
@@ -148,6 +155,101 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
         assertEquals(List.of((Object) accepted), events);
     }
 
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawSubinterfaceConflictContracts")
+    void register_whenProxyListsGenericContractBesideRawSubinterface_preservesConflict(Class<?>[] contracts) {
+        EventBus bus = EventBus.create();
+        Object proxy = recordingProxy(new ArrayList<>(), contracts);
+        IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+        assertTrue(error.getMessage().contains("Conflicting"), error.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @Test
+    void parameterizesSuperinterface_whenDiamondRevisitsRawBranch_expandsSharedAncestorOnlyOnce() throws Exception {
+        var lookup = EventBus.class.getDeclaredMethod("parameterizesSuperinterface", Type.class, Class.class, boolean.class, Set.class);
+        lookup.setAccessible(true);
+        List<Class<?>> visits = new ArrayList<>();
+        Set<Class<?>> visited = new HashSet<>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public boolean add(Class<?> type) {
+                if (type == RawTaggedStringSub.class) {
+                    visits.add(type);
+                }
+                return super.add(type);
+            }
+        };
+        // Count visits below the shared node, avoiding a timing assertion on the build machine.
+        assertEquals(false, lookup.invoke(null, RawDiamond.class, TaggedStringSub.class, true, visited));
+        assertEquals(List.of(RawTaggedStringSub.class), visits);
+        assertEquals(true, lookup.invoke(null, TypedTaggedStringSub.class, TaggedStringSub.class, true, visited));
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawSubinterfaceTextContracts")
+    void register_whenProxyListsGenericContractBesideRawSubinterface_usesOnlyAnnotatedChannel(Class<?>[] contracts) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = recordingProxy(events, contracts);
+        EventBus bus = EventBus.create().register(proxy);
+        assertFalse(bus.hasSubscribers(null, String.class));
+        bus.post("ignored").post("text", "first");
+        bus.register(proxy, "all").post("all", "second");
+        assertEquals(List.of("first", "second"), events);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawSubinterfaceMissingBoundOrders")
+    void register_whenProxyListsMissingBoundContractBesideRawSubinterface_throwsTypeNotPresent(Class<?>[] contracts) throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalInterface.class, EventBusProxyTypeBindingTest.class, ProxySubscriberFixtures.class, SubscriberFixtures.class,
+                MissingBoundHandler.class, RawMissingBoundHandler.class);
+        Class<?>[] isolated = new Class<?>[contracts.length];
+        for (int i = 0; i < contracts.length; i++) {
+            isolated[i] = loader.loadClass(contracts[i].getName());
+        }
+        Object proxy = Proxy.newProxyInstance(loader, isolated, (self, method, args) -> null);
+        EventBus bus = EventBus.create();
+        TypeNotPresentException error = assertThrows(TypeNotPresentException.class, () -> bus.register(proxy));
+        assertEquals(OptionalInterface.class.getName(), error.typeName());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("unboundedAndBoundedNumberContracts")
+    void register_whenProxyCombinesUnboundedAndBoundedGenericContracts_usesOnlyAnnotatedChannel(Class<?>[] contracts) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = recordingProxy(events, contracts);
+        EventBus bus = EventBus.create().register(proxy);
+        assertFalse(bus.hasSubscribers(null, Number.class));
+        bus.post(1).post("num", 2);
+        bus.register(proxy, "all").post("all", 3);
+        assertEquals(List.of(2, 3), events);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawObjectAndBoundedNumberContracts")
+    void register_whenRawObjectMeetsBoundedVariable_prefersNumberSignature(Class<?>[] contracts) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = recordingProxy(events, contracts);
+        EventBus bus = EventBus.create().register(proxy);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(1).post("num", 2).register(proxy, "all").post("all", 3).post("all", "wrong");
+        assertEquals(List.of(2, 3), events);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("rawConcreteAndUnboundedContracts")
+    void register_whenProxyCombinesRawConcreteAndUnboundedContracts_usesOnlyAnnotatedChannel(Class<?>[] contracts) {
+        List<Object> events = new ArrayList<>();
+        Object proxy = recordingProxy(events, contracts);
+        EventBus bus = EventBus.create().register(proxy);
+        assertFalse(bus.hasSubscribers(null, String.class));
+        bus.post("ignored").post("text", "first");
+        bus.register(proxy, "all").post("all", "second");
+        assertEquals(List.of("first", "second"), events);
+    }
+
     interface TypedSubscriberMid<T> extends Subscriber<T> {
     }
 
@@ -200,6 +302,16 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
     }
 
     interface NumberBoundedSubscriberMid<T extends Number> extends Subscriber<T> {
+    }
+
+    interface ObjectSubscriber extends Subscriber<Object> {
+    }
+
+    interface TaggedObject<X> extends ObjectSubscriber {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawTaggedObject extends TaggedObject {
     }
 
     interface CharSeqBoundedSubscriberMid<T extends CharSequence> extends Subscriber<T> {
@@ -259,6 +371,49 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
     }
 
     interface DirectIntegerListener extends GenericListener<Integer> {
+    }
+
+    interface TaggedNumberDirect<X> extends GenericListener<Number> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawTaggedNumberDirect extends TaggedNumberDirect {
+    }
+
+    interface TaggedStringSub<X> extends Subscriber<String> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawTaggedStringSub extends TaggedStringSub {
+    }
+
+    interface SharedRawBranch extends RawTaggedStringSub {
+    }
+
+    interface LeftRawBranch extends SharedRawBranch {
+    }
+
+    interface RightRawBranch extends SharedRawBranch {
+    }
+
+    interface RawDiamond extends LeftRawBranch, RightRawBranch {
+    }
+
+    interface TypedTaggedStringSub extends TaggedStringSub<String> {
+    }
+
+    public interface MissingBoundHandler<T extends Object & OptionalInterface> {
+        @Subscribe
+        void on(T event);
+    }
+
+    @SuppressWarnings("rawtypes")
+    public interface RawMissingBoundHandler extends MissingBoundHandler {
+    }
+
+    interface NumberCallback {
+        @Subscribe(eventId = "num")
+        void on(Number event);
     }
 
     private static Stream<Named<Class<?>[]>> rawAndSpecializedContracts() {
@@ -321,5 +476,29 @@ public class EventBusProxyTypeBindingTest extends ProxySubscriberFixtures {
 
     private static Stream<Named<Class<?>[]>> wildcardOwnerContracts() {
         return allOrders(GenericBatches.class, TextBatches.class, BatchArrayCallback.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawSubinterfaceConflictContracts() {
+        return allOrders(TaggedNumberDirect.class, RawTaggedNumberDirect.class, DirectIntegerListener.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawSubinterfaceTextContracts() {
+        return allOrders(TaggedStringSub.class, RawTaggedStringSub.class, TextCallback.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawSubinterfaceMissingBoundOrders() {
+        return bothOrders(MissingBoundHandler.class, RawMissingBoundHandler.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> unboundedAndBoundedNumberContracts() {
+        return allOrders(TypedSubscriberMid.class, NumberBoundedSubscriberMid.class, NumberCallback.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawObjectAndBoundedNumberContracts() {
+        return allOrders(RawTaggedObject.class, NumberBoundedSubscriberMid.class, NumberCallback.class);
+    }
+
+    private static Stream<Named<Class<?>[]>> rawConcreteAndUnboundedContracts() {
+        return allOrders(RawTaggedStrings.class, TypedSubscriberMid.class, TextCallback.class);
     }
 }

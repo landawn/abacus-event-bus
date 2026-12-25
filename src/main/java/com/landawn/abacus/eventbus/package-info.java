@@ -38,7 +38,7 @@
  * <p>Use
  * {@link EventBus#hasSubscribers(Class)} to check unqualified handlers,
  * {@link EventBus#hasSubscribers(String, Class)} to check a specific ID (passing {@code null} or an
- * empty string for unqualified posts), and {@link EventBus#hasAnySubscribers(Class)} to check across
+ * empty string for unqualified handlers), and {@link EventBus#hasAnySubscribers(Class)} to check across
  * all IDs. These queries check routing only. Delivery filters, concurrent registration changes
  * and executor rejection can still prevent a callback.</p>
  *

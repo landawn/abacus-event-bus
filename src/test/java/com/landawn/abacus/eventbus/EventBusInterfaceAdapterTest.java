@@ -59,6 +59,26 @@ public class EventBusInterfaceAdapterTest extends ProxySubscriberFixtures {
 
     // Generated callbacks
 
+    @Test
+    void register_whenPublicDefaultHasSameResolvedBound_dispatchesToHiddenLambda() {
+        List<Integer> events = new ArrayList<>();
+        HiddenNumberHandler<Integer> listener = events::add;
+        EventBus.create().register(listener).post(1);
+        assertEquals(List.of(1), events);
+    }
+
+    public interface DefaultOverload<T> {
+        default void on(T value) {
+            throw new AssertionError("This default is an independent overload");
+        }
+    }
+
+    // The lambda implements on(Number). The inherited default still has its own on(Object) entry point.
+    interface HiddenNumberHandler<T extends Number> extends DefaultOverload<Number> {
+        @Subscribe
+        void on(T value);
+    }
+
     @ParameterizedTest
     @EnumSource(LambdaContract.class)
     void register_whenLambdaTargetsSpecializedOrCompositeContracts_usesOnlySpecializedHandler(LambdaContract contract) {

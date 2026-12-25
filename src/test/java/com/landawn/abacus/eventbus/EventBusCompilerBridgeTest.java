@@ -4,11 +4,13 @@ import static com.landawn.abacus.eventbus.BridgeFixtures.SCALA_UNBOXING_SUBSCRIB
 import static com.landawn.abacus.eventbus.BridgeFixtures.UNBOXING_SUBSCRIBER;
 import static com.landawn.abacus.eventbus.BridgeFixtures.forwardingBridges;
 import static com.landawn.abacus.eventbus.BridgeFixtures.incompleteImplementation;
+import static com.landawn.abacus.eventbus.BridgeFixtures.kotlinUnboxingBridge;
 import static com.landawn.abacus.eventbus.BridgeFixtures.overloadedSubscriber;
 import static com.landawn.abacus.eventbus.BridgeFixtures.unboxingSubscriber;
 import static com.landawn.abacus.eventbus.BridgeFixtures.withEclipseBridge;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -26,6 +28,8 @@ import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
 import org.objectweb.asm.Opcodes;
 
 import com.landawn.abacus.TestBase;
@@ -84,6 +88,27 @@ public class EventBusCompilerBridgeTest extends TestBase {
         assertTrue(bus.subscribers(String.class).isEmpty());
         bus.post("ignored").post("text", "accepted").register(handler, "all").post("all", "once");
         assertEquals(List.of("accepted", "once"), handler.events);
+    }
+
+    /** Public subclasses of non-public bases expose on(String) via a visibility bridge that specializedOverload must follow. */
+    @Test
+    void register_whenPublicSubclassOfHiddenAbstractBaseLacksGenericBridge_usesVisibilityBridge() throws Exception {
+        // Keep the package-private superclass and public subclass in the same loader so they share a runtime package.
+        Map<String, byte[]> definitions = fixtureDefinitions(EventBusCompilerBridgeTest.class, HiddenTextRelay.class, PublicStringRelay.class);
+        definitions.put(PublicStringRelay.class.getName(), rewriteFixture(PublicStringRelay.class, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                boolean genericBridge = (access & Opcodes.ACC_BRIDGE) != 0 && name.equals("on") && descriptor.equals("(Ljava/lang/CharSequence;)V");
+                return genericBridge ? null : super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        }));
+        EventRecorder relay = (EventRecorder) definingLoader(null, definitions, true).loadClass(PublicStringRelay.class.getName())
+                .getConstructor()
+                .newInstance();
+        EventBus bus = EventBus.create().register(relay);
+        assertTrue(bus.subscribers(StringBuilder.class).isEmpty());
+        bus.post(new StringBuilder("ignored")).post("accepted");
+        assertEquals(List.of("accepted"), relay.received);
     }
 
     /** Models an older implementation compiled before the interface added its abstract callback. */
@@ -211,6 +236,167 @@ public class EventBusCompilerBridgeTest extends TestBase {
         assertEquals(0, bus.countOfSubscribers());
     }
 
+    /** on(Number) cannot implement Subscriber<Integer>, so on(int) is the only target even if the bridge cannot be read. */
+    @ParameterizedTest(name = "bytecode available: {0}")
+    @ValueSource(booleans = { true, false })
+    void register_whenUnboxingBridgeHasWiderOverload_keepsBothHandlersIndependent(boolean exposeBytecode) throws Exception {
+        EventRecorder counter = primitiveSubscriber(WiderOverloadCounter.class, WiderOverloadCounter.class, exposeBytecode);
+        EventBus bus = EventBus.create().register(counter);
+        assertFalse(bus.hasSubscribers(Double.class));
+        bus.post(1).post(1.5).post("number", 2).post("number", 2.5);
+        assertEquals(List.of("int:1", "number:2", "number:2.5"), counter.received);
+    }
+
+    // Overridden primitive callbacks
+
+    /** The inherited bridge makes a virtual call, so on(int) in the subclass replaces the superclass's handler and settings. */
+    @ParameterizedTest(name = "{0}, bytecode available: {2}")
+    @MethodSource("primitiveOverrides")
+    void register_whenSubclassOverridesUnboxingTarget_usesOnlyOverride(Class<?> fixture, Class<?> bridgeOwner, boolean exposeBytecode) throws Exception {
+        EventRecorder counter = primitiveSubscriber(fixture, bridgeOwner, exposeBytecode);
+        EventBus bus = EventBus.create().register(counter);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(1).post("id", 2);
+        assertEquals(List.of("override:2"), counter.received);
+
+        // An ID override puts every handler on one channel, where a second registration would deliver twice.
+        counter.received.clear();
+        bus.register(counter, "all").post("all", 3).post("all", "ignored");
+        assertEquals(List.of("override:3"), counter.received);
+    }
+
+    /** javac repeats on(int) as a visibility bridge in a public subclass of a non-public Kotlin class. */
+    @Test
+    void register_whenPublicSubclassInheritsHiddenUnboxingTarget_registersItOnce() throws Exception {
+        EventRecorder counter = primitiveSubscriber(VisibleCounter.class, HiddenCounter.class, true);
+        assertTrue(counter.getClass().getDeclaredMethod("on", int.class).isBridge());
+        EventBus bus = EventBus.create().register(counter);
+        assertFalse(bus.hasSubscribers(Integer.class));
+        bus.post(1).post("id", 2).register(counter, "all").post("all", 3);
+        assertEquals(List.of("hidden:2", "hidden:3"), counter.received);
+    }
+
+    /** A bridge that calls super.on(int) bypasses the subclass, which leaves two independent handlers. */
+    @Test
+    void register_whenUnboxingBridgeCallsSuperDirectly_keepsSubclassHandlerSeparate() throws Exception {
+        EventRecorder counter = primitiveSubscriber(SuperCallOverride.class, SuperCallCounter.class, true);
+        EventBus bus = EventBus.create().register(counter);
+        bus.post(1).post("id", 2);
+        assertEquals(List.of("base:1", "override:2"), counter.received);
+
+        counter.received.clear();
+        bus.register(counter, "all").post("all", 3);
+        assertHaveSameElements(List.of("base:3", "override:3"), counter.received);
+    }
+
+    public static class WiderOverloadCounter extends EventRecorder implements Subscriber<Object> {
+        public void on(int event) {
+            received.add("int:" + event);
+        }
+
+        @Subscribe(eventId = "number")
+        public void on(Number event) {
+            received.add("number:" + event);
+        }
+
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class PlainCounter extends EventRecorder implements Subscriber<Object> {
+        public void on(int event) {
+            received.add("base:" + event);
+        }
+
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class AnnotatedOverride extends PlainCounter {
+        @Override
+        @Subscribe(eventId = "id")
+        public void on(int event) {
+            received.add("override:" + event);
+        }
+    }
+
+    public static class AnnotatedCounter extends EventRecorder implements Subscriber<Object> {
+        @Subscribe(eventId = "id")
+        public void on(int event) {
+            received.add("base:" + event);
+        }
+
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class UnannotatedOverride extends AnnotatedCounter {
+        @Override
+        public void on(int event) {
+            received.add("override:" + event);
+        }
+    }
+
+    public static class InheritingCounter extends UnannotatedOverride {
+    }
+
+    public static class PrimitiveBase extends EventRecorder {
+        public void on(int event) {
+            received.add("base:" + event);
+        }
+    }
+
+    public static class InheritedTargetCounter extends PrimitiveBase implements Subscriber<Object> {
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class InheritedTargetOverride extends InheritedTargetCounter {
+        @Override
+        @Subscribe(eventId = "id")
+        public void on(int event) {
+            received.add("override:" + event);
+        }
+    }
+
+    public static class SuperCallCounter extends PrimitiveBase implements Subscriber<Object> {
+        @Override
+        public void on(Object event) {
+            super.on((int) event);
+        }
+    }
+
+    public static class SuperCallOverride extends SuperCallCounter {
+        @Override
+        @Subscribe(eventId = "id")
+        public void on(int event) {
+            received.add("override:" + event);
+        }
+    }
+
+    static class HiddenCounter extends EventRecorder implements Subscriber<Object> {
+        @Subscribe(eventId = "id")
+        public void on(int event) {
+            received.add("hidden:" + event);
+        }
+
+        @Override
+        public void on(Object event) {
+            on((int) event);
+        }
+    }
+
+    public static class VisibleCounter extends HiddenCounter {
+    }
+
     public static class ForwardingBase extends EventRecorder {
         public void on(Object event) {
             received.add(event);
@@ -243,6 +429,18 @@ public class EventBusCompilerBridgeTest extends TestBase {
     }
 
     public static class StringRelay extends TextRelay<String> {
+    }
+
+    abstract static class HiddenTextRelay<T extends CharSequence> extends EventRecorder implements Subscriber<T> {
+        @Override
+        public abstract void on(T event);
+
+        public void on(String event) {
+            received.add(event);
+        }
+    }
+
+    public static class PublicStringRelay extends HiddenTextRelay<String> {
     }
 
     public abstract static class AnnotatedRelay<T extends CharSequence> extends EventRecorder {
@@ -367,6 +565,25 @@ public class EventBusCompilerBridgeTest extends TestBase {
 
     private static Stream<Arguments> defaultMethodBridges() {
         return Stream.of(Arguments.of(DefaultCounter.class, Counter.class), Arguments.of(InheritedDefaultCounter.class, InheritedCounter.class));
+    }
+
+    /** Loads a subscriber whose {@code bridgeOwner} supplies a Kotlin-style bridge from on(Object) to on(int). */
+    private static EventRecorder primitiveSubscriber(Class<?> fixture, Class<?> bridgeOwner, boolean exposeBytecode) throws Exception {
+        List<Class<?>> fixtures = new ArrayList<>(List.of(EventBusCompilerBridgeTest.class));
+        for (Class<?> type = fixture; type != EventRecorder.class; type = type.getSuperclass()) {
+            fixtures.add(type);
+        }
+        Map<String, byte[]> definitions = fixtureDefinitions(fixtures.toArray(Class<?>[]::new));
+        definitions.put(bridgeOwner.getName(), kotlinUnboxingBridge(bridgeOwner));
+        return (EventRecorder) definingLoader(null, definitions, exposeBytecode).loadClass(fixture.getName()).getConstructor().newInstance();
+    }
+
+    private static Stream<Arguments> primitiveOverrides() {
+        return Stream.of(true, false)
+                .flatMap(exposeBytecode -> Stream.of(Arguments.of(Named.of("annotated override", AnnotatedOverride.class), PlainCounter.class, exposeBytecode),
+                        Arguments.of(Named.of("inherited annotation", UnannotatedOverride.class), AnnotatedCounter.class, exposeBytecode),
+                        Arguments.of(Named.of("override in the middle class", InheritingCounter.class), AnnotatedCounter.class, exposeBytecode),
+                        Arguments.of(Named.of("target above the bridge", InheritedTargetOverride.class), InheritedTargetCounter.class, exposeBytecode)));
     }
 
     private static Stream<Arguments> unboxingOverloads() {

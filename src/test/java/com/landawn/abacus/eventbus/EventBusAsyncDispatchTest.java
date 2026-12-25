@@ -2,7 +2,9 @@ package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
@@ -66,6 +68,27 @@ public class EventBusAsyncDispatchTest extends TestBase {
         assertEquals(1, queued.size(), "Unregistration must prevent selection for future posts");
         assertEquals(0, bus.countOfSubscribers());
         queued.forEach(Runnable::run);
+        assertEquals(List.of("accepted"), subscriber.received);
+    }
+
+    @Test
+    void post_whenExecutorRetainsTasks_releasesSubmittingThreadAfterAcceptanceOrFailure() throws Exception {
+        List<Runnable> queued = new ArrayList<>();
+        AsyncUnfilteredSubscriber subscriber = new AsyncUnfilteredSubscriber();
+        EventBus bus = EventBus.create("retained", task -> {
+            queued.add(task);
+            if (queued.size() == 2) {
+                throw new AssertionError("submission failed");
+            }
+        }).register(subscriber);
+
+        bus.post("accepted");
+        assertEquals("submission failed", assertThrows(AssertionError.class, () -> bus.post("failed")).getMessage());
+        assertEquals(2, queued.size());
+        for (Runnable task : queued) {
+            assertNull(accessibleField(task.getClass(), "submittingThread").get(task));
+        }
+        queued.getFirst().run();
         assertEquals(List.of("accepted"), subscriber.received);
     }
 

@@ -13,6 +13,7 @@ import java.util.List;
 import java.util.concurrent.RejectedExecutionException;
 
 import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.appender.AppenderLoggingException;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.parallel.ResourceLock;
@@ -302,6 +303,34 @@ public class EventBusDiagnosticsTest extends TestBase {
             assertDoesNotThrow(() -> bus.post("").post("\ud83d\ude80"));
             assertEquals(List.of("", "\ud83d\ude80"), healthy.events);
             assertTrue(logs.stream().anyMatch(log -> log.getMessage().getFormattedMessage().contains(BrokenHandlerText.class.getName() + "@")));
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
+    void post_whenDeliveryFailureLoggingThrows_propagatesOnceAndStopsRemainingHandlers(ThreadMode mode) {
+        withLogs(Level.ERROR, Level.ERROR, logs -> {
+            EventBus bus = EventBus.create("inline-failing-log", Runnable::run);
+            Collector second = new Collector();
+            bus.register(new FailingHandler(), "id", mode).register(second, "id", mode);
+
+            assertThrows(AppenderLoggingException.class, () -> bus.post("id", "event"));
+
+            assertEquals(1, logs.size(), "A logging failure must not be caught and logged a second time");
+            assertTrue(second.events.isEmpty(), "A delivery-logging exception must stop remaining handlers");
+        });
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
+    void register_whenStickyReplayFailureLoggingThrows_propagatesOnceAndStopsRemainingReplays(ThreadMode mode) {
+        withLogs(Level.ERROR, Level.ERROR, logs -> {
+            EventBus bus = EventBus.create("inline-failing-sticky-log", Runnable::run);
+            bus.postSticky("id", "first").postSticky("id", "second");
+
+            assertThrows(AppenderLoggingException.class, () -> bus.register(new FailingHandler(), "id", mode));
+
+            assertEquals(1, logs.size(), "A sticky replay logging failure must not be caught and logged a second time");
         });
     }
 

@@ -399,6 +399,22 @@ public class EventBusEnclosingMemberTest extends TestBase {
         }
     }
 
+    /** A is declared on on() itself, so reifying List<A> never evaluates A's bound T or the enclosing method. */
+    public static class ReachableIntersectionArgService extends OptionalService {
+        public ReachableIntersectionArgService() {
+            listener = listener(null);
+        }
+
+        private static <T extends Number & Comparable<T>> Object listener(OptionalInterface optional) {
+            return new EventRecorder() {
+                @Subscribe
+                public <A extends T, U extends List<A> & OptionalInterface> void on(U event) {
+                    received.add(event);
+                }
+            };
+        }
+    }
+
     private static EventRecorder isolatedListener(Class<?> unavailable, Class<? extends OptionalService> service, boolean exposeBytecode) throws Exception {
         List<Class<?>> fixtures = new ArrayList<>(List.of(EventBusEnclosingMemberTest.class, OptionalService.class, service));
         for (Class<?> type = service.getConstructor().newInstance().listener.getClass(); type != service; type = type.getEnclosingClass()) {
@@ -412,7 +428,8 @@ public class EventBusEnclosingMemberTest extends TestBase {
     private static Stream<Arguments> erasedParameters() {
         List<String> list = List.of("list");
         return Stream.of(Arguments.of(ListService.class, list), Arguments.of(NestedListService.class, list), Arguments.of(CapturedListService.class, list),
-                Arguments.of(OwnBoundService.class, 7), Arguments.of(LocalClassBoundService.class, 7), Arguments.of(InnerMethodBoundService.class, 7));
+                Arguments.of(ReachableIntersectionArgService.class, list), Arguments.of(OwnBoundService.class, 7),
+                Arguments.of(LocalClassBoundService.class, 7), Arguments.of(InnerMethodBoundService.class, 7));
     }
 
     private static Stream<Arguments> unrecoverableParameters() {

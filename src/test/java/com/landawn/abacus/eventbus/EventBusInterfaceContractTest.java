@@ -7,10 +7,13 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import java.lang.reflect.Proxy;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Stream;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.MethodSource;
 import org.junit.jupiter.params.provider.ValueSource;
 
 import com.landawn.abacus.TestBase;
@@ -105,6 +108,67 @@ public class EventBusInterfaceContractTest extends TestBase {
         bus.register(handler).post("inherited", 1).post("override", 2).post("override", "text");
         assertEquals(List.of(2, "text"), handler.events);
         assertEquals(1, bus.countOfSubscribers());
+    }
+
+    @Test
+    void register_whenSingleAdapterSubinterfaceResolvesConflictingRawSuperinterfaces_succeeds() {
+        final List<Object> lambdaEvents = new ArrayList<>();
+        final AnnotatedRawOverrideInterface lambda = lambdaEvents::add;
+        EventBus.create().register(lambda).post("inherited", 1).post("override", 2).post("override", "text");
+        assertEquals(List.of(2, "text"), lambdaEvents);
+
+        final List<Object> proxyEvents = new ArrayList<>();
+        final Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { AnnotatedRawOverrideInterface.class },
+                (self, method, args) -> {
+                    if (method.getDeclaringClass() != Object.class) {
+                        proxyEvents.add(args[0]);
+                    }
+                    return null;
+                });
+        EventBus.create().register(proxy).post("inherited", 1).post("override", 3).post("override", "proxy");
+        assertEquals(List.of(3, "proxy"), proxyEvents);
+
+        final List<Object> subLambdaEvents = new ArrayList<>();
+        final AnnotatedRawSubscriberOverride subLambda = subLambdaEvents::add;
+        EventBus.create().register(subLambda).post(1).post("override", 4).post("override", "sub");
+        assertEquals(List.of(4, "sub"), subLambdaEvents);
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @MethodSource("conflictingAnnotatedSubinterfaces")
+    void register_whenProxyCombinesRawOrUnspecializedAnnotatedSubinterfaceWithSpecializedSibling_rejectsConflict(String name, Class<?> first, Class<?> second) {
+        final Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), new Class<?>[] { first, second }, (self, method, args) -> null);
+        final EventBus bus = EventBus.create();
+        final IllegalArgumentException error = assertThrows(IllegalArgumentException.class, () -> bus.register(proxy));
+        assertTrue(error.getMessage().contains("Conflicting"), error.getMessage());
+        assertEquals(0, bus.countOfSubscribers());
+    }
+
+    @ParameterizedTest
+    @ValueSource(classes = { AlphaOverride.class, ZetaOverride.class })
+    void register_whenEquivalentSiblingSortsBeforeOrAfterCoveringOverride_acceptsProxy(Class<?> sibling) {
+        Class<?> override = AnnotatedRawSubscriberOverride.class;
+        for (Class<?>[] contracts : List.of(new Class<?>[] { sibling, override }, new Class<?>[] { override, sibling })) {
+            List<Object> events = new ArrayList<>();
+            Object proxy = Proxy.newProxyInstance(getClass().getClassLoader(), contracts, (self, method, args) -> {
+                if (method.getDeclaringClass() != Object.class) {
+                    events.add(args[0]);
+                }
+                return null;
+            });
+            EventBus.create().register(proxy).post("ignored").post("override", 1).post("override", "text");
+            assertEquals(List.of(1, "text"), events);
+        }
+    }
+
+    interface AlphaOverride {
+        @Subscribe(eventId = "override")
+        void on(Object event);
+    }
+
+    interface ZetaOverride {
+        @Subscribe(eventId = "override")
+        void on(Object event);
     }
 
     interface ZeroIntervalContract {
@@ -234,5 +298,73 @@ public class EventBusInterfaceContractTest extends TestBase {
         @Override
         public void handle(final Object event) {
         }
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface AnnotatedRawOverrideInterface extends BoundedNumberCallback, BoundedTextCallback {
+        @Override
+        @Subscribe(eventId = "override")
+        void handle(Object event);
+    }
+
+    interface NumberSub<T extends Number> extends Subscriber<T> {
+    }
+
+    interface TextSub<T extends CharSequence> extends Subscriber<T> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface AnnotatedRawSubscriberOverride extends NumberSub, TextSub {
+        @Override
+        @Subscribe(eventId = "override")
+        void on(Object event);
+    }
+
+    interface StringSubscriberContract extends Subscriber<String> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    interface RawAnnotatedSubscriber extends Subscriber {
+        @Override
+        @Subscribe(eventId = "text")
+        void on(Object event);
+    }
+
+    interface AnnotatedGenericSub<T> extends Subscriber<T> {
+        @Override
+        @Subscribe(eventId = "text")
+        void on(T event);
+    }
+
+    interface BoundedCharSeqSub<T extends CharSequence> extends Subscriber<T> {
+        @Override
+        @Subscribe(eventId = "text")
+        default void on(T event) {
+        }
+    }
+
+    interface GenericEventListener<T> {
+        @Subscribe(eventId = "parent")
+        void on(T event);
+    }
+
+    interface AnnotatedGenericListenerSub<T> extends GenericEventListener<T> {
+        @Override
+        @Subscribe(eventId = "child")
+        void on(T event);
+    }
+
+    interface StringEventListener extends GenericEventListener<String> {
+    }
+
+    private static Stream<Arguments> conflictingAnnotatedSubinterfaces() {
+        return Stream.of(Arguments.of("raw subscriber first", RawAnnotatedSubscriber.class, StringSubscriberContract.class),
+                Arguments.of("string subscriber first vs raw", StringSubscriberContract.class, RawAnnotatedSubscriber.class),
+                Arguments.of("generic subscriber first", AnnotatedGenericSub.class, StringSubscriberContract.class),
+                Arguments.of("string subscriber first vs generic", StringSubscriberContract.class, AnnotatedGenericSub.class),
+                Arguments.of("bounded charseq subscriber first", BoundedCharSeqSub.class, StringSubscriberContract.class),
+                Arguments.of("string subscriber first vs bounded charseq", StringSubscriberContract.class, BoundedCharSeqSub.class),
+                Arguments.of("generic listener sub first", AnnotatedGenericListenerSub.class, StringEventListener.class),
+                Arguments.of("string listener first vs generic sub", StringEventListener.class, AnnotatedGenericListenerSub.class));
     }
 }

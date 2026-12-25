@@ -76,6 +76,28 @@ final class BridgeFixtures {
         return defineWithResource(reader.getClassName(), writer.toByteArray(), exposeBytecode).getConstructor().newInstance();
     }
 
+    /**
+     * Turns a fixture's {@code on(Object)} into the unboxing bridge kotlinc emits for {@code Subscriber<Int>}. The source
+     * implements {@code Subscriber<Object>} so that javac accepts a handwritten {@code on(Object)} beside {@code on(int)}.
+     */
+    static byte[] kotlinUnboxingBridge(Class<?> fixture) throws Exception {
+        return rewriteFixture(fixture, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public void visit(int version, int access, String name, String signature, String superName, String[] interfaces) {
+                super.visit(version, access, name, signature.replace("Subscriber<Ljava/lang/Object;>", "Subscriber<Ljava/lang/Integer;>"), superName,
+                        interfaces);
+            }
+
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                if (name.equals("on") && descriptor.equals("(Ljava/lang/Object;)V")) {
+                    access |= Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC;
+                }
+                return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        });
+    }
+
     /** Mark the Object and Number entry points as bridges while retaining javac's method bodies and stack maps. */
     static byte[] forwardingBridges(Class<?> fixture) throws Exception {
         return rewriteFixture(fixture, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
@@ -85,6 +107,26 @@ final class BridgeFixtures {
                     access |= Opcodes.ACC_BRIDGE | Opcodes.ACC_SYNTHETIC;
                 }
                 return super.visitMethod(access, name, descriptor, signature, exceptions);
+            }
+        });
+    }
+
+    /**
+     * Fixes how the fixture's bridge calls the method it inherits, whichever compiler built this suite. javac emits
+     * {@code invokespecial}, which bypasses an override in a subclass. The Eclipse compiler emits {@code invokevirtual}.
+     */
+    static byte[] inheritedBridgeCall(Class<?> fixture, boolean superCall) throws Exception {
+        String owner = Type.getInternalName(superCall ? fixture.getSuperclass() : fixture);
+        return rewriteFixture(fixture, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                return (access & Opcodes.ACC_BRIDGE) == 0 ? method : new MethodVisitor(Opcodes.ASM9, method) {
+                    @Override
+                    public void visitMethodInsn(int opcode, String ignored, String target, String targetDescriptor, boolean isInterface) {
+                        super.visitMethodInsn(superCall ? Opcodes.INVOKESPECIAL : Opcodes.INVOKEVIRTUAL, owner, target, targetDescriptor, false);
+                    }
+                };
             }
         });
     }

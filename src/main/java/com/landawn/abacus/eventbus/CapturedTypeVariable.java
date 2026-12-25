@@ -48,12 +48,12 @@ final class CapturedTypeVariable {
      * Returns whether erasing the parameter of {@code handler} loses a bound supplied by an unavailable enclosing declaration.
      *
      * @param handler the single-parameter method whose generic parameter type or bound cannot be loaded
-     * @return {@code true} if the parameter depends on such a declaration, or if a class file needed to decide is unavailable
+     * @return {@code true} if the parameter depends on such a declaration, or if the required class files or enclosing declarations cannot be inspected
      */
     static boolean isLostBy(final Method handler) {
         try {
-            for (final String name : variablesOf(handler, null)) {
-                if (isLost(name, handler, new HashSet<>())) {
+            for (final String name : variablesOf(handler, null).direct) {
+                if (isLost(name, handler, new HashSet<>(), true)) {
                     return true;
                 }
             }
@@ -63,14 +63,27 @@ final class CapturedTypeVariable {
         }
     }
 
-    /** Finds the declaration of {@code name} from the inside out, as reflection does, and follows its bounds. */
-    private static boolean isLost(final String name, final GenericDeclaration start, final Set<TypeVariable<?>> visited) throws IOException {
+    /**
+     * Finds the declaration of {@code name} from the inside out, as reflection does, and optionally follows its bounds.
+     * For a type variable used only as a type argument inside an intersection bound (for example {@code A} in
+     * {@code <A extends T, U extends List<A> & OptionalInterface>}), JDK reflection resolves {@code A}'s declaration
+     * via scope lookup without evaluating {@code A}'s bounds; {@code followBounds = false} mirrors that behavior so
+     * reachable type arguments are not falsely rejected because of their own bounds.
+     */
+    private static boolean isLost(final String name, final GenericDeclaration start, final Set<TypeVariable<?>> visited, final boolean followBounds)
+            throws IOException {
         for (GenericDeclaration scope = start; scope != null;) {
             for (final TypeVariable<?> variable : scope.getTypeParameters()) {
                 if (variable.getName().equals(name)) {
-                    if (visited.add(variable)) { // <T extends Comparable<T>> mentions itself.
-                        for (final String bound : variablesOf(scope, name)) {
-                            if (isLost(bound, scope, visited)) {
+                    if (followBounds && visited.add(variable)) { // <T extends Comparable<T>> mentions itself.
+                        final VariableUse bounds = variablesOf(scope, name);
+                        for (final String bound : bounds.direct) {
+                            if (isLost(bound, scope, visited, true)) {
+                                return true;
+                            }
+                        }
+                        for (final String bound : bounds.nested) {
+                            if (isLost(bound, scope, visited, false)) {
                                 return true;
                             }
                         }
@@ -101,17 +114,24 @@ final class CapturedTypeVariable {
         return false;
     }
 
+    /** Type variables referenced directly (determining erasure/bounds) versus as type arguments inside an intersection bound. */
+    private record VariableUse(Set<String> direct, Set<String> nested) {
+        static final VariableUse EMPTY = new VariableUse(Set.of(), Set.of());
+    }
+
     /**
      * Returns the type variables that determine the erasure or the additional bounds of a type.
      *
      * @param declaration the declaration whose generic signature is read
      * @param variable the type parameter whose bounds are inspected, or {@code null} for the parameter of a handler
+     * @return the direct and intersection-nested type variable names referenced by the signature
+     * @throws IOException if the class file is missing, mismatched or does not contain {@code declaration}
      */
-    private static Set<String> variablesOf(final GenericDeclaration declaration, final String variable) throws IOException {
+    private static VariableUse variablesOf(final GenericDeclaration declaration, final String variable) throws IOException {
         final Class<?> owner = declaration instanceof Executable executable ? executable.getDeclaringClass() : (Class<?>) declaration;
         final String signature = genericSignature(owner, declaration);
         if (signature == null) {
-            return Set.of(); // Nothing generic was declared.
+            return VariableUse.EMPTY; // Nothing generic was declared.
         }
         final Variables variables = new Variables(variable);
         new SignatureReader(signature).accept(variables);
@@ -130,6 +150,10 @@ final class CapturedTypeVariable {
             }
             final SignatureFinder finder = new SignatureFinder(declaration);
             reader.accept(finder, ClassReader.SKIP_CODE | ClassReader.SKIP_DEBUG | ClassReader.SKIP_FRAMES);
+            if (!finder.found) {
+                // Fail closed if a stale/mismatched same-name class file omits the declared method or constructor.
+                throw new IOException("Declaration not found in class file for " + owner.getName());
+            }
             return finder.result;
         }
     }
@@ -138,6 +162,7 @@ final class CapturedTypeVariable {
     private static final class SignatureFinder extends ClassVisitor {
         private final String memberName;
         private final String memberDescriptor;
+        private boolean found;
         private String result;
 
         SignatureFinder(final GenericDeclaration declaration) {
@@ -157,6 +182,7 @@ final class CapturedTypeVariable {
         @Override
         public void visit(final int version, final int access, final String name, final String signature, final String superName, final String[] interfaces) {
             if (memberName == null) {
+                found = true;
                 result = signature;
             }
         }
@@ -164,6 +190,7 @@ final class CapturedTypeVariable {
         @Override
         public MethodVisitor visitMethod(final int access, final String name, final String descriptor, final String signature, final String[] exceptions) {
             if (name.equals(memberName) && descriptor.equals(memberDescriptor)) {
+                found = true;
                 result = signature;
             }
             return null;
@@ -172,6 +199,9 @@ final class CapturedTypeVariable {
 
     /** Collects type variables from the bounds of one type parameter, or from the method parameter. */
     private static final class Variables extends SignatureVisitor {
+        private static final SignatureVisitor IGNORED = new SignatureVisitor(Opcodes.ASM9) {
+        };
+
         private final String target;
         private final Set<String> direct = new LinkedHashSet<>();
         private final Set<String> nested = new LinkedHashSet<>();
@@ -183,12 +213,10 @@ final class CapturedTypeVariable {
             this.target = target;
         }
 
-        Set<String> result() {
-            // List<T> routes by List whatever T is. In Number & Comparable<T>, however, losing T also hides Comparable.
-            if (bounds > 1) {
-                direct.addAll(nested);
-            }
-            return direct;
+        VariableUse result() {
+            // List<T> routes by List whatever T is. In Number & Comparable<T>, however, losing T also hides Comparable
+            // because reifying the bound list fails on scope lookup for T.
+            return new VariableUse(direct, bounds > 1 ? nested : Set.of());
         }
 
         @Override
@@ -206,13 +234,9 @@ final class CapturedTypeVariable {
             return bound();
         }
 
-        private static SignatureVisitor ignored() {
-            return new TypeUse(new HashSet<>(), new HashSet<>());
-        }
-
         private SignatureVisitor bound() {
             if (!current.equals(target)) {
-                return ignored();
+                return IGNORED;
             }
             bounds++;
             return new TypeUse(direct, nested);
@@ -220,28 +244,28 @@ final class CapturedTypeVariable {
 
         @Override
         public SignatureVisitor visitParameterType() {
-            return target == null ? new TypeUse(direct, nested) : ignored();
+            return target == null ? new TypeUse(direct, nested) : IGNORED;
         }
 
-        /** Return types, exceptions and supertypes never affect the parameter. */
+        // Return types, exceptions and supertypes never affect the parameter.
         @Override
         public SignatureVisitor visitReturnType() {
-            return ignored();
+            return IGNORED;
         }
 
         @Override
         public SignatureVisitor visitExceptionType() {
-            return ignored();
+            return IGNORED;
         }
 
         @Override
         public SignatureVisitor visitSuperclass() {
-            return ignored();
+            return IGNORED;
         }
 
         @Override
         public SignatureVisitor visitInterface() {
-            return ignored();
+            return IGNORED;
         }
     }
 

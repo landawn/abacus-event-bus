@@ -47,7 +47,9 @@ import com.landawn.abacus.util.ThreadMode;
  * declaration of an overridden method supplies its settings, so overriding a handler without repeating the
  * annotation keeps the subscription. An annotated class method takes precedence
  * over interface declarations. If unrelated interfaces specify different settings or resolved event
- * types for one handler, annotate the override to resolve the conflict.
+ * types for one handler, annotate the override to resolve the conflict. An inherited compiler
+ * bridge can call a superclass method directly, bypassing a subclass override. In that case,
+ * a subscription through that bridge stays separate from an annotated subclass override.
  * A {@link Subscriber} implementation can annotate its {@link Subscriber#on(Object) on}
  * method to configure the same options.</p>
  *
@@ -93,7 +95,7 @@ public @interface Subscribe {
      * background threads. A custom executor may run the handler inline.
      *
      * <p>A non-{@code null} thread mode supplied at registration overrides this setting for every handler
-     * on that subscriber.</p>
+     * on that subscriber. An unsupported annotation value is still rejected even when overridden at registration.</p>
      *
      * @return the delivery mode
      * @see EventBus#create(String, java.util.concurrent.Executor)
@@ -106,7 +108,10 @@ public @interface Subscribe {
      * match their raw class. For example, a strict {@code int} handler accepts {@link Integer} events,
      * while a strict {@link Number} handler can never receive a post because {@code Number} is abstract.
      * A query such as {@code bus.hasSubscribers(Number.class)} can still find that handler because
-     * it checks the supplied class directly.
+     * it checks the supplied class directly. With intersection type bounds, exact matching applies to
+     * the primary bound while all additional bounds must still be satisfied; if the primary bound does
+     * not itself satisfy every additional bound (for example {@code <T extends Number & Runnable>}),
+     * the handler matches neither any event nor any type query.
      *
      * @return {@code true} for exact class matching
      */
@@ -115,8 +120,8 @@ public @interface Subscribe {
     /**
      * Requests replay of retained events matching this handler's type and effective event ID when
      * the subscriber registers. Replay order is unspecified. Each replay uses the usual thread mode,
-     * throttling and deduplication settings. An accepted replay can therefore suppress the next live
-     * event. A live post can also reach the new handler before replay finishes.
+     * throttling and deduplication settings. An accepted replay can therefore suppress subsequent
+     * replayed or live events. A live post can also reach the new handler before replay finishes.
      *
      * <p>{@link EventBus#postSticky(String, Object) postSticky} considers all matching handlers for
      * live delivery, including those with {@code sticky = false}. Each channel retains events by
@@ -158,9 +163,10 @@ public @interface Subscribe {
      * reposting that instance after mutating it still counts as a duplicate.
      *
      * <p>For distinct instances the bus tests {@code incoming.equals(previous)}. The comparison
-     * runs outside the handler lock and can repeat if a concurrent or reentrant post changes
-     * the previous event. If the comparison throws an exception, the bus logs it and skips this
-     * handler without recording the incoming event.
+     * runs outside the handler lock and can repeat if a concurrent or reentrant post or a rolled-back
+     * submission changes the handler's history. If the comparison throws an exception, the bus logs it
+     * (and restores the thread's interrupt status if it is an {@link InterruptedException}; see
+     * {@link EventBus#post(String, Object)}) and skips this handler without recording the incoming event.
      * An {@link Error} from the comparison propagates to the caller and stops the remaining deliveries.</p>
      *
      * @return {@code true} to suppress consecutive duplicates

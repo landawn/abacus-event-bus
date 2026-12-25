@@ -31,7 +31,7 @@ public class BridgeTargetTest extends TestBase {
         Method integer = type.getMethod("on", Integer.class);
         Method text = type.getMethod("on", String.class);
         Method bridge = type.getMethod("on", Number.class);
-        assertEquals(integer, BridgeTarget.resolve(bridge, List.of(text, integer), Set.of(type)));
+        assertEquals(new BridgeTarget.Call(integer, false), BridgeTarget.resolve(bridge, List.of(text, integer), Set.of(type)));
         IllegalArgumentException failure = assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(bridge, List.of(text), Set.of(type)));
         assertEquals("Cannot identify the overload invoked by " + bridge, failure.getMessage());
         assertNull(failure.getCause());
@@ -65,6 +65,50 @@ public class BridgeTargetTest extends TestBase {
         } else {
             assertNull(failure.getCause());
         }
+    }
+
+    @Test
+    void resolve_whenBridgeCallsNonStaticZeroArgHelperWithSameName_ignoresNonMatchingArity() throws Exception {
+        // Models Kotlin's Number.intValue()I unboxing inside a bridge for a handler named intValue on a Number subclass.
+        Class<?> type = defineWithResource(Type.getInternalName(NumericHandler.class), forwardingBridges(NumericHandler.class), true);
+        Method bridge = type.getMethod("intValue", Object.class);
+        Method primitive = type.getMethod("intValue", int.class);
+        Method boxed = type.getMethod("intValue", Integer.class);
+        assertEquals(new BridgeTarget.Call(primitive, false), BridgeTarget.resolve(bridge, List.of(boxed, primitive), Set.of(type, Number.class)));
+    }
+
+    @Test
+    void resolve_whenMultipleCandidatesShareDescriptor_selectsMostSpecificAndHonorsInvokeSpecial() throws Exception {
+        Class<?> virtualType = defineWithResource(Type.getInternalName(HierarchyForwarder.class), forwardingBridges(HierarchyForwarder.class), true);
+        Method virtualBridge = virtualType.getMethod("on", Object.class);
+        Method baseDefault = BaseDefault.class.getMethod("on", StringBuilder.class);
+        Method subDefault = SubDefault.class.getMethod("on", StringBuilder.class);
+        Set<Class<?>> hierarchy = Set.of(virtualType, BaseDefault.class, SubDefault.class);
+
+        // Even when BaseDefault precedes SubDefault in candidate order, SubDefault is more specific.
+        assertEquals(new BridgeTarget.Call(subDefault, false), BridgeTarget.resolve(virtualBridge, List.of(baseDefault, subDefault), hierarchy));
+        StringBuilder virtualResult = new StringBuilder();
+        virtualBridge.invoke(virtualType.getConstructor().newInstance(), virtualResult);
+        assertEquals("sub", virtualResult.toString());
+
+        // invokespecial must bypass the class override as well as the competing default.
+        Method siblingDefault = SiblingDefault.class.getMethod("on", StringBuilder.class);
+        Class<?> specialType = defineWithResource(Type.getInternalName(SpecialForwarder.class), forwardingBridges(SpecialForwarder.class), true);
+        Method specialBridge = specialType.getMethod("on", Object.class);
+        Set<Class<?>> specialHierarchy = Set.of(specialType, BaseDefault.class, SubDefault.class, SiblingDefault.class);
+        Method classOverride = specialType.getMethod("on", StringBuilder.class);
+        assertEquals(new BridgeTarget.Call(siblingDefault, true),
+                BridgeTarget.resolve(specialBridge, List.of(classOverride, subDefault, siblingDefault), specialHierarchy));
+        StringBuilder specialResult = new StringBuilder();
+        specialBridge.invoke(specialType.getConstructor().newInstance(), specialResult);
+        assertEquals("sibling", specialResult.toString());
+
+        // Mixing invokespecial to two unrelated interface owners must be rejected as ambiguous.
+        Class<?> ambiguousType = defineWithResource(Type.getInternalName(AmbiguousSpecialForwarder.class), forwardingBridges(AmbiguousSpecialForwarder.class),
+                true);
+        Method ambiguousBridge = ambiguousType.getMethod("on", Object.class);
+        assertThrows(IllegalArgumentException.class, () -> BridgeTarget.resolve(ambiguousBridge, List.of(subDefault, siblingDefault),
+                Set.of(ambiguousType, BaseDefault.class, SubDefault.class, SiblingDefault.class)));
     }
 
     private enum InvalidResource {
@@ -103,6 +147,94 @@ public class BridgeTargetTest extends TestBase {
 
     public static class UnrelatedListener {
         public void on(String value) {
+        }
+    }
+
+    public static class NumericHandler extends Number {
+        private static final long serialVersionUID = 1L;
+
+        public void intValue(Object value) {
+            intValue(((Number) value).intValue());
+        }
+
+        public void intValue(int value) {
+        }
+
+        public void intValue(Integer value) {
+        }
+
+        @Override
+        public int intValue() {
+            return 0;
+        }
+
+        @Override
+        public long longValue() {
+            return 0;
+        }
+
+        @Override
+        public float floatValue() {
+            return 0;
+        }
+
+        @Override
+        public double doubleValue() {
+            return 0;
+        }
+    }
+
+    public interface BaseDefault {
+        default void on(StringBuilder event) {
+            event.append("base");
+        }
+    }
+
+    public interface SubDefault extends BaseDefault {
+        @Override
+        default void on(StringBuilder event) {
+            event.append("sub");
+        }
+    }
+
+    public interface SiblingDefault {
+        default void on(StringBuilder event) {
+            event.append("sibling");
+        }
+    }
+
+    public static class HierarchyForwarder implements SubDefault {
+        public void on(Object event) {
+            // Use a distinct descriptor so virtual dispatch reaches the default instead of recursing.
+            BaseDefault self = this;
+            self.on((StringBuilder) event);
+        }
+    }
+
+    public static class SpecialForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            SiblingDefault.super.on((StringBuilder) event);
+        }
+    }
+
+    public static class AmbiguousSpecialForwarder implements SubDefault, SiblingDefault {
+        @Override
+        public void on(StringBuilder event) {
+            event.append("class");
+        }
+
+        public void on(Object event) {
+            StringBuilder result = (StringBuilder) event;
+            if (result.isEmpty()) {
+                SubDefault.super.on(result);
+            } else {
+                SiblingDefault.super.on(result);
+            }
         }
     }
 }

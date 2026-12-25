@@ -172,6 +172,71 @@ public class EventBusNamedModuleTest extends TestBase {
                 """));
     }
 
+    @Test
+    void register_whenNamedModuleLambdaExtendsPublicSuperinterface_invokesWithoutOpeningPackage(@TempDir Path directory) throws Exception {
+        assertEquals("[consumer, exported, rejected]", runNamedModule(directory, "exports app.handlers;", """
+                package app.handlers;
+                import java.lang.reflect.InaccessibleObjectException;
+                import java.util.function.Consumer;
+                import com.landawn.abacus.eventbus.*;
+                public class Main {
+                    public interface PublicHandler<T> { void accept(T event); }
+                    public interface GenericDefaultBase<T> {
+                        default <M extends T> void on(M event) { throw new AssertionError("wrong generic default"); }
+                    }
+                    interface StringConsumer extends Consumer<String> {
+                        @Override @Subscribe void accept(String event);
+                    }
+                    interface HiddenStringHandler extends PublicHandler<String> {
+                        @Override @Subscribe void accept(String event);
+                    }
+                    interface HiddenOverloadSub extends GenericDefaultBase<String> {
+                        @Subscribe void on(String event);
+                    }
+                    public static void main(String[] args) {
+                        java.util.List<String> seen = new java.util.ArrayList<>();
+                        StringConsumer consumer = seen::add;
+                        HiddenStringHandler exported = seen::add;
+                        EventBus.create().register(consumer).post("consumer");
+                        EventBus.create().register(exported).post("exported");
+                        HiddenOverloadSub unrelated = seen::add;
+                        try {
+                            EventBus.create().register(unrelated);
+                            throw new AssertionError("Unrelated generic default overload must not satisfy access for HiddenOverloadSub.on(String)");
+                        } catch (InaccessibleObjectException expected) {
+                            seen.add("rejected");
+                        }
+                        System.out.print("RESULT=" + seen);
+                    }
+                }
+                """));
+    }
+
+    @Test
+    void register_whenProxyCombinesExportedAndHiddenInterfacesInEitherOrder_prefersExportedInterface(@TempDir Path directory) throws Exception {
+        assertEquals("[first, second]", runNamedModule(directory, "exports app.handlers;", """
+                package app.handlers;
+                import java.lang.reflect.Proxy;
+                import com.landawn.abacus.eventbus.*;
+                public class Main {
+                    public interface PublicIface { @Subscribe void on(String event); }
+                    interface HiddenIface { @Subscribe void on(String event); }
+                    public static void main(String[] args) {
+                        java.util.List<String> seen = new java.util.ArrayList<>();
+                        Object publicFirst = Proxy.newProxyInstance(Main.class.getClassLoader(),
+                                new Class<?>[] { PublicIface.class, HiddenIface.class },
+                                (self, method, params) -> { seen.add((String) params[0]); return null; });
+                        Object hiddenFirst = Proxy.newProxyInstance(Main.class.getClassLoader(),
+                                new Class<?>[] { HiddenIface.class, PublicIface.class },
+                                (self, method, params) -> { seen.add((String) params[0]); return null; });
+                        EventBus.create().register(publicFirst).post("first");
+                        EventBus.create().register(hiddenFirst).post("second");
+                        System.out.print("RESULT=" + seen);
+                    }
+                }
+                """));
+    }
+
     /**
      * Compiles {@code app.handlers.Main} into a named module, runs it in a child JVM and returns what it printed after {@code RESULT=}.
      *

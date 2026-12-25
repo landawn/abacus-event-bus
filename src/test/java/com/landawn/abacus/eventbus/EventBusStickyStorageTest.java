@@ -1,5 +1,8 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.rewriteFixture;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -8,14 +11,22 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.lang.reflect.Field;
+import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
+import org.objectweb.asm.ClassVisitor;
+import org.objectweb.asm.MethodVisitor;
+import org.objectweb.asm.Opcodes;
+import org.objectweb.asm.Type;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.eventbus.StringSubscriberFixtures.StickyStringSubscriber;
@@ -143,6 +154,102 @@ public class EventBusStickyStorageTest extends TestBase {
         assertTrue(eventBus.removeStickyEvent("single", "only"));
         Object afterRemoveLast = channels.get(eventBus);
         assertNotSame(beforeRemoveLast, afterRemoveLast, "Removing the last named sticky event must replace stickyChannels");
+    }
+
+    @Test
+    void postSticky_whenFirstEventInsertionFails_doesNotPublishNamedChannel() throws Exception {
+        // Replace only the retention map in an isolated copy of the bus. The outer channel map
+        // still accepts writes, so publishing a channel before its first event would leave it visible.
+        Class<?> channel = stickyChannel("").getClass();
+        Map<String, byte[]> definitions = fixtureDefinitions(EventBus.class.getNestMembers());
+        definitions.put(channel.getName(), rewriteFixture(channel, writer -> new ClassVisitor(Opcodes.ASM9, writer) {
+            @Override
+            public MethodVisitor visitMethod(int access, String name, String descriptor, String signature, String[] exceptions) {
+                MethodVisitor method = super.visitMethod(access, name, descriptor, signature, exceptions);
+                if (!"<init>".equals(name)) {
+                    return method;
+                }
+                return new MethodVisitor(Opcodes.ASM9, method) {
+                    private String replaceMap(String type) {
+                        return Type.getInternalName(IdentityHashMap.class).equals(type) ? Type.getInternalName(FailingEventMap.class) : type;
+                    }
+
+                    @Override
+                    public void visitTypeInsn(int opcode, String type) {
+                        super.visitTypeInsn(opcode, replaceMap(type));
+                    }
+
+                    @Override
+                    public void visitMethodInsn(int opcode, String owner, String name, String descriptor, boolean isInterface) {
+                        super.visitMethodInsn(opcode, replaceMap(owner), name, descriptor, isInterface);
+                    }
+                };
+            }
+        }));
+        Class<?> type = definingLoader(null, definitions, true).loadClass(EventBus.class.getName());
+        Object isolated = type.getMethod("create").invoke(null);
+        Method post = type.getMethod("postSticky", String.class, Object.class);
+        InvocationTargetException failure = assertThrows(InvocationTargetException.class, () -> post.invoke(isolated, "new-id", "payload"));
+        assertTrue(failure.getCause() instanceof OutOfMemoryError);
+        assertEquals("initial event insertion", failure.getCause().getMessage());
+        assertTrue(((Map<?, ?>) accessibleField(type, "stickyChannels").get(isolated)).isEmpty());
+        assertEquals(false, type.getMethod("removeAllStickyEvents").invoke(isolated));
+    }
+
+    public static class FailingEventMap extends IdentityHashMap<Object, Object> {
+        private static final long serialVersionUID = 1L;
+
+        public FailingEventMap(int size) {
+            super(size);
+        }
+
+        @Override
+        public Object put(Object key, Object value) {
+            throw new OutOfMemoryError("initial event insertion");
+        }
+    }
+
+    @Test
+    void postSticky_whenInsertingNewNamedChannelFails_doesNotLeakEmptyChannel() throws Exception {
+        Field channelsField = accessibleField(EventBus.class, "stickyChannels");
+        channelsField.set(eventBus, new ConcurrentHashMap<String, Object>() {
+            private static final long serialVersionUID = 1L;
+
+            @Override
+            public Object put(String key, Object value) {
+                throw new OutOfMemoryError("simulated");
+            }
+        });
+
+        assertEquals("simulated", assertThrows(OutOfMemoryError.class, () -> eventBus.postSticky("new-id", "payload")).getMessage());
+        assertTrue(eventBus.stickyEvents("new-id", String.class).isEmpty());
+        assertFalse(eventBus.removeAllStickyEvents(), "A failed new-channel retention must not leave an empty channel behind");
+    }
+
+    @Test
+    void removeStickyEvent_whenNamedChannelEmpties_detachesWithoutAllocatingReplacementMap() throws Exception {
+        eventBus.postSticky("ephemeral", "value");
+        Object detachedChannel = stickyChannel("ephemeral");
+        Object originalMap = accessibleField(detachedChannel.getClass(), "events").get(detachedChannel);
+
+        assertTrue(eventBus.removeStickyEvent("ephemeral", "value"));
+        assertSame(originalMap, accessibleField(detachedChannel.getClass(), "events").get(detachedChannel),
+                "Detaching an empty named channel must not allocate a fresh map on the discarded channel");
+        assertTrue(((Map<?, ?>) accessibleField(EventBus.class, "stickyChannels").get(eventBus)).isEmpty());
+        assertFalse(eventBus.removeAllStickyEvents());
+    }
+
+    @Test
+    void removeAllStickyEvents_whenUnqualifiedChannelCleared_clearsEntriesBeforeTableReplacement() throws Exception {
+        eventBus.postSticky("unqualified").postSticky("named", "value");
+        Object unqualified = stickyChannel("");
+        Map<?, ?> beforeMap = (Map<?, ?>) accessibleField(unqualified.getClass(), "events").get(unqualified);
+
+        assertTrue(eventBus.removeAllStickyEvents());
+        assertTrue(beforeMap.isEmpty(), "reset() must clear the prior map in place before allocating a replacement table");
+        assertNotSame(beforeMap, accessibleField(unqualified.getClass(), "events").get(unqualified));
+        assertTrue(eventBus.stickyEvents(String.class).isEmpty());
+        assertTrue(eventBus.stickyEvents("named", String.class).isEmpty());
     }
 
     private Object retainedMap(String eventId) throws Exception {

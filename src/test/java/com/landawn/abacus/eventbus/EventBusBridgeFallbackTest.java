@@ -1,5 +1,8 @@
 package com.landawn.abacus.eventbus;
 
+import static com.landawn.abacus.eventbus.BridgeFixtures.inheritedBridgeCall;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.definingLoader;
+import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureDefinitions;
 import static com.landawn.abacus.eventbus.FixtureClassLoader.fixtureLoader;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -8,6 +11,7 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 
 import org.junit.jupiter.api.Tag;
@@ -147,6 +151,72 @@ public class EventBusBridgeFallbackTest extends TestBase {
         assertEquals(0, bus.countOfSubscribers());
     }
 
+    @Test
+    void register_whenSuperclassLosesTypeArgumentBesidePrimitiveOverload_followsBridgeToSuperclass() throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusBridgeFallbackTest.class, SubscriberFixtures.class, UnannotatedNumericParent.class,
+                DegradedParentWithPrimitive.class);
+        EventRecorder listener = (EventRecorder) loader.loadClass(DegradedParentWithPrimitive.class.getName()).getConstructor().newInstance();
+
+        EventBus bus = EventBus.create().register(listener);
+        bus.post(1).post("primitive", 2);
+
+        assertEquals(List.of("boxed:1", "primitive:2"), listener.received);
+    }
+
+    @Test
+    void register_whenSuperclassLosesTypeArgumentWithBroadDescriptorAndAnnotatedInterface_deduplicatesBridges() throws Exception {
+        ClassLoader loader = fixtureLoader(OptionalElement.class, EventBusBridgeFallbackTest.class, SubscriberFixtures.class, UnannotatedNumericParent.class,
+                IntCallback.class, DegradedParentWithAnnotatedInterface.class);
+        EventRecorder listener = (EventRecorder) loader.loadClass(DegradedParentWithAnnotatedInterface.class.getName()).getConstructor().newInstance();
+
+        EventBus bus = EventBus.create().register(listener);
+        assertFalse(bus.hasSubscribers(null, Integer.class));
+        bus.post(1).post("ints", 2);
+        bus.register(listener, "all").post("all", 3);
+
+        assertEquals(List.of("boxed:2", "boxed:3"), listener.received);
+    }
+
+    @Test
+    void register_whenDegradedInterfaceListPrecedesSubinterfaceDefault_followsBridgeToSubinterface() throws Exception {
+        ClassLoader loader = fixtureLoader(DisposableEvent.class, EventBusBridgeFallbackTest.class, SubscriberFixtures.class, UnrelatedGeneric.class,
+                BaseDegradedDefault.class, SubDegradedDefault.class, DegradedDefaultOrderListener.class);
+        EventRecorder listener = (EventRecorder) loader.loadClass(DegradedDefaultOrderListener.class.getName()).getConstructor().newInstance();
+
+        EventBus bus = EventBus.create().register(listener, "defaults");
+        bus.post("defaults", "ok");
+
+        assertEquals(List.of("sub:ok"), listener.received);
+    }
+
+    /** With javac, the inherited on(Object) uses invokespecial to bypass the child's on(Number). */
+    @Test
+    void register_whenInheritedBridgeCallsSuperDirectly_keepsRawChildHandlerSeparate() throws Exception {
+        for (Class<?> missing : new Class<?>[] { null, OptionalElement.class }) {
+            EventRecorder listener = rawNumericChild(missing, true);
+            EventBus bus = EventBus.create().register(listener);
+            bus.post(1).post("child", 2).post(3.5).post("child", 4.5);
+            assertEquals(List.of("boxed:1", "child:2", "child:4.5"), listener.received);
+            listener.received.clear();
+            bus.register(listener, "all").post("all", 3);
+            assertHaveSameElements(List.of("boxed:3", "child:3"), listener.received);
+        }
+    }
+
+    /** With the Eclipse compiler, the same bridge uses invokevirtual and reaches the child's on(Number). */
+    @Test
+    void register_whenInheritedBridgeCallsVirtually_usesOnlyRawChildHandler() throws Exception {
+        for (Class<?> missing : new Class<?>[] { null, OptionalElement.class }) {
+            EventRecorder listener = rawNumericChild(missing, false);
+            EventBus bus = EventBus.create().register(listener);
+            bus.post(1).post("child", 2).post(3.5).post("child", 4.5);
+            assertEquals(List.of("child:2", "child:4.5"), listener.received);
+            listener.received.clear();
+            bus.register(listener, "all").post("all", 3);
+            assertEquals(List.of("child:3"), listener.received);
+        }
+    }
+
     public static class GenericOverloads<T> {
         public void on(Set<DisposableEvent> unrelated) {
             throw new AssertionError("An inherited overload must be ignored");
@@ -264,6 +334,68 @@ public class EventBusBridgeFallbackTest extends TestBase {
         public void handle(Double event) {
             received.add(event);
         }
+    }
+
+    public static class UnannotatedNumericParent<N extends Number, M> extends EventRecorder {
+        public void on(N event) {
+            received.add("boxed:" + event);
+        }
+    }
+
+    public static class DegradedParentWithPrimitive extends UnannotatedNumericParent<Integer, OptionalElement> implements Subscriber<Integer> {
+        @Subscribe(eventId = "primitive")
+        public void on(int event) {
+            received.add("primitive:" + event);
+        }
+    }
+
+    public static class NumericBridge<X> extends UnannotatedNumericParent<Integer, OptionalElement> implements Subscriber<Integer> {
+    }
+
+    @SuppressWarnings("rawtypes")
+    public static class RawNumericChild extends NumericBridge {
+        @Override
+        @Subscribe(eventId = "child")
+        public void on(Number event) {
+            received.add("child:" + event);
+        }
+    }
+
+    public interface IntCallback {
+        @Subscribe(eventId = "ints")
+        void on(Integer event);
+    }
+
+    public static class DegradedParentWithAnnotatedInterface extends UnannotatedNumericParent<Integer, OptionalElement>
+            implements Subscriber<Integer>, IntCallback {
+    }
+
+    public interface BaseDegradedDefault<T> extends Subscriber<T> {
+        @Override
+        default void on(T event) {
+            ((EventRecorder) this).received.add("base:" + event);
+        }
+    }
+
+    public interface SubDegradedDefault extends BaseDegradedDefault<Object> {
+        @Override
+        default void on(Object event) {
+            ((EventRecorder) this).received.add("sub:" + event);
+        }
+    }
+
+    public static class DegradedDefaultOrderListener extends EventRecorder
+            implements BaseDegradedDefault<Object>, SubDegradedDefault, UnrelatedGeneric<DisposableEvent> {
+        public void on(String unrelated) {
+            throw new AssertionError("Unannotated overload must not be invoked");
+        }
+    }
+
+    private static EventRecorder rawNumericChild(Class<?> missing, boolean superCall) throws Exception {
+        Map<String, byte[]> definitions = fixtureDefinitions(EventBusBridgeFallbackTest.class, SubscriberFixtures.class, UnannotatedNumericParent.class,
+                RawNumericChild.class);
+        definitions.put(NumericBridge.class.getName(), inheritedBridgeCall(NumericBridge.class, superCall));
+        return (EventRecorder) definingLoader(missing, definitions, true).loadClass(RawNumericChild.class.getName()).getConstructor().newInstance();
     }
 
     private static Object specializedListener(boolean exposeBytecode) throws Exception {
