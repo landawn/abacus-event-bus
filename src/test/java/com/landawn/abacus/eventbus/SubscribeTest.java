@@ -2,7 +2,6 @@ package com.landawn.abacus.eventbus;
 
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -15,39 +14,14 @@ import java.lang.reflect.Method;
 
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ThreadMode;
 
 @Tag("unit")
 public class SubscribeTest extends TestBase {
-
-    @Test
-    void annotation_whenAttributesAreOmitted_exposesDocumentedDefaults() throws NoSuchMethodException {
-        Method method = AnnotationFixture.class.getDeclaredMethod("defaults", String.class);
-        Subscribe annotation = method.getAnnotation(Subscribe.class);
-        assertNotNull(annotation);
-        assertEquals(Subscribe.class, annotation.annotationType());
-        assertEquals(ThreadMode.DEFAULT, annotation.threadMode());
-        assertFalse(annotation.strictEventType());
-        assertFalse(annotation.sticky());
-        assertEquals("", annotation.eventId());
-        assertEquals(0, annotation.intervalMillis());
-        assertFalse(annotation.deduplicate());
-    }
-
-    @Test
-    void annotation_whenAttributesAreConfigured_preservesValues() throws NoSuchMethodException {
-        Method method = AnnotationFixture.class.getDeclaredMethod("configured", String.class);
-        Subscribe annotation = method.getAnnotation(Subscribe.class);
-        assertNotNull(annotation);
-        assertEquals(ThreadMode.THREAD_POOL_EXECUTOR, annotation.threadMode());
-        assertEquals("testId", annotation.eventId());
-        assertTrue(annotation.sticky());
-        assertTrue(annotation.strictEventType());
-        assertEquals(5000, annotation.intervalMillis());
-        assertTrue(annotation.deduplicate());
-    }
 
     @Test
     void annotation_whenGeneratingJavadoc_exposesHandlerSettings() {
@@ -66,6 +40,27 @@ public class SubscribeTest extends TestBase {
         Target target = Subscribe.class.getAnnotation(Target.class);
         assertNotNull(target);
         assertArrayEquals(new ElementType[] { ElementType.METHOD }, target.value());
+    }
+
+    @ParameterizedTest(name = "{0}")
+    @CsvSource(textBlock = """
+            # fixture    mode                  strict sticky id      interval deduplicate
+            defaults,    DEFAULT,              false, false, '',     0,       false
+            configured,  THREAD_POOL_EXECUTOR, true,  true,  testId, 5000,    true
+            """)
+    void annotation_whenReadingHandlerSettings_preservesDefaultsAndOverrides(String fixture, ThreadMode mode, boolean strict, boolean sticky, String eventId,
+            long intervalMillis, boolean deduplicate) throws NoSuchMethodException {
+        Method method = AnnotationFixture.class.getDeclaredMethod(fixture, String.class);
+        Subscribe annotation = method.getAnnotation(Subscribe.class);
+
+        assertNotNull(annotation);
+        assertEquals(Subscribe.class, annotation.annotationType());
+        assertEquals(mode, annotation.threadMode());
+        assertEquals(strict, annotation.strictEventType());
+        assertEquals(sticky, annotation.sticky());
+        assertEquals(eventId, annotation.eventId());
+        assertEquals(intervalMillis, annotation.intervalMillis());
+        assertEquals(deduplicate, annotation.deduplicate());
     }
 
     private static class AnnotationFixture {

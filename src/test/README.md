@@ -1,131 +1,163 @@
 # Unit tests
 
-Run the full suite with `mvn clean test`. Generate coverage with
-`mvn clean test jacoco:report`; the report is in `target/site/jacoco/index.html`.
-Run the explicit suite with `mvn -Dtest=AbacusEventBusTestSuite test`.
-Maven supplies the JVM module options needed by the shutdown-hook tests.
-The cleanup plan and scenario consolidation record are in [TEST_CLEANUP_PLAN.md](TEST_CLEANUP_PLAN.md).
-The explicit suite is an alternative entry point; do not select it together with
-all individual test classes in the same invocation.
+Run `mvn clean test jacoco:report` on JDK 25 for the full suite and open
+`target/site/jacoco/index.html` for coverage. The project compiles with
+`--release 21`. Maven supplies the JVM module options for the shutdown-hook tests.
 
-## Ownership
+Run `mvn -Dtest=AbacusEventBusTestSuite test` to use the JUnit Platform package
+suite instead. Selecting both the suite and individual classes in one invocation
+runs the cases twice. Test classes in `com.landawn.abacus.eventbus` use the
+`unit` tag and inherit `base-test` from `TestBase`.
 
-Each behavior has one primary owner. Different overloads, subscriber forms,
-thread modes, and failure interleavings remain separate cases where they exercise
-different contracts.
+## Where to find a test
+
+Each row names the test class responsible for a method or behavior. The EventBus
+sections follow the production source. Related overloads stay together, and
+contracts that span methods have a separate owner. Source order helps readers.
+Tests run independently without `@Order`.
+
+### Production types
 
 | Class | Scope |
 | --- | --- |
-| `EventBusTest` | Creation, identifiers, singleton, subscriber queries, counts, and snapshots |
-| `EventBusRegistrationTest` | Registration overloads, validation, ID overrides, identity, replacement, removal, and compaction after a burst |
-| `EventBusRoutingTest` | Synchronous delivery, event IDs, type hierarchy, strict matching, payload identity, and subscriber failure isolation |
-| `EventBusFilteringTest` | Synchronous deduplication and interval behavior |
-| `EventBusStickyTest` | Sticky replay, event identity, retained channels, queries, removal, and compaction after a burst |
-| `EventBusAsyncDispatchTest` | Public asynchronous posting, filtering before execution, sticky delivery, unregistration, and failure recovery |
-| `EventBusDispatchRegressionTest` | Reentrant and concurrent equality checks during submission rollback |
-| `EventBusDeliveryTest` | Diagnostic error isolation, interrupt status after handler failures and sticky replay, reentrant deduplication, primitive arrays and void queries |
-| `EventBusReservationTest` | Package-private dispatch, reservation commit/release, failure history, throwable identity, deterministic completion races, and an exhaustive check of overlapping submissions |
-| `EventBusExecutorContractTest` | Executor selection, thread modes, worker properties and permissions under a security manager, shutdown hooks, and executor lifetime |
-| `EventBusWorkerIsolationTest` | Worker access-control context, application-defined thread groups, and nested virtual-thread groups |
-| `EventBusConcurrencyTest` | Concurrent registration, sticky delivery, reentrancy, deduplication, and deadlock regressions |
-| `EventBusLookupCacheTest` | Cache invalidation, event-ID retention, and concurrent delivery |
-| `EventBusGenericTest` | Subscriber discovery, inherited annotations, generic resolution, and overloads |
-| `EventBusDiscoveryRegressionTest` | Compiler bridges, visibility, raw superclasses, generic method bounds and overloads, conflicting event types, and dependent wildcard bounds |
-| `EventBusReflectionTest` | Proxy bridges and unannotated targets, interface order, shared erased methods, bounded type variables, raw and parameterized callbacks, raw superinterfaces, annotation conflicts, generic overloads, and missing optional generic element types |
-| `EventBusClassLoaderTest` | Subscriber and event class-loader retention, optional and unlinkable type arguments and bounds, and bytecode shapes javac cannot produce |
-| `EventBusSubIdentifierTest` | Metadata identity and synthetic interval boundaries |
-| `EventBusDiagnosticsTest` | Logging failures, diagnostic formatting, and failure isolation |
-| `SubscribeTest` | Annotation defaults, configured values, Javadoc visibility, retention, and target |
-| `SubscriberTest` | Generic callback contract, direct invocation, and typed method references with replay |
+| `BridgeTargetTest` | Resolving a forwarding method from bytecode, ambiguous targets and invalid resources |
+| `CapturedTypeVariableTest` | Detecting lost variables in enclosing declarations, including stripped and mismatched class files |
+| `SubscribeTest` | Javadoc visibility, retention, target, annotation defaults and configured values |
+| `SubscriberTest` | Generic callback shape and direct invocation, including null |
+
+### EventBus creation and worker lifetime
+
+| Class | Scope |
+| --- | --- |
+| `EventBusExecutorLifecycleTest` | Tracking executor services by identity, weak references, registry capacity and orderly termination |
+| `EventBusWorkerIsolationTest` | Default worker priority, request context, thread group and class-loader retention |
+| `EventBusThreadGroupTest` | Selecting a regular top-level group, including virtual threads and application-defined groups |
+| `EventBusShutdownHookTest` | Hook installation, in-flight work, interruption and bus creation while the JVM is shutting down |
+| `EventBusSecurityManagerTest` | Restricted workers, shutdown hooks, thread groups and denied reflective access |
+| `EventBusTest` | Default singleton, factory overloads, identifiers and string representation |
+| `EventBusExecutorContractTest` | Executor selection, supported modes, annotation defaults and registration overrides |
+
+### Queries and shared API contracts
+
+| Class | Scope |
+| --- | --- |
+| `EventBusSubscriberQueryTest` | Subscriber lists, counts, identity and channel-specific versus all-channel membership |
+| `EventBusSnapshotContractTest` | Empty results and independent mutable snapshots across subscriber and sticky queries |
+| `EventBusQueryTypeContractTest` | Primitive boxing, array identity, void and null types across queries and sticky removal |
+| `EventBusUnqualifiedChannelTest` | Null and empty IDs across subscriber lookup, posting, sticky replay, queries and removal |
+
+### Registration, discovery and removal
+
+| Class | Scope |
+| --- | --- |
+| `EventBusRegistrationTest` | Registration overloads, callback forms, ID overrides, validation, identity, replacement and removal |
+| `EventBusRegistrationRollbackTest` | Route and handler allocation failures, retry, partial insertion and preservation of prior filter history |
+| `EventBusStickyReplayTest` | Registration-time replay, filtering, reentrant changes and previously queued callbacks |
+| `EventBusHandlerValidationTest` | Missing handlers, static methods, visibility, private interface helpers and arity |
+| `EventBusHandlerMetadataTest` | Cached handler immutability, direct dispatch and choice of narrower method |
+| `EventBusHandlerInheritanceTest` | Inherited handlers, overrides, overloads and annotation conflicts |
+| `EventBusInterfaceContractTest` | Inherited interface annotations, equivalent metadata and conflicting sibling declarations |
+| `EventBusInterfaceAdapterTest` | Generated proxy, lambda, method-reference and method-handle implementations |
+| `EventBusNamedModuleTest` | Reflective access through open, exported and closed module packages |
+| `EventBusBridgeResolutionTest` | Selecting bridge targets, visibility and inherited methods across package boundaries |
+| `EventBusCompilerBridgeTest` | Compiler-generated forwarding methods and bytecode shapes outside ordinary javac output |
+| `EventBusBridgeFallbackTest` | Lost type arguments, competing overloads and unavailable bridge bytecode |
+| `EventBusProxySignatureTest` | Shared erased proxy methods, generic overloads, matching and conflicting settings |
+| `EventBusGenericTypeTest` | Generic listener resolution, array components and type bounds |
+| `EventBusIntersectionBoundTest` | Enforcing all applicable bounds and handling reordered bounds |
+| `EventBusRawTypeTest` | Raw superclasses, erased overrides and overloads |
+| `EventBusProxyTypeBindingTest` | Merging raw, specialized, compatible and conflicting proxy interfaces in different orders |
+| `EventBusEnclosingTypeTest` | Generic owners, nested listeners, rebinding and dependent wildcards |
+| `EventBusEnclosingMemberTest` | Listener registration when enclosing method or constructor metadata is unavailable |
+| `EventBusMissingTypeTest` | Unavailable type arguments, erased parameters and recovery from concrete callbacks |
+| `EventBusMissingBoundTest` | Unavailable bounds, overriding parameter types and unrecoverable constraints |
+| `EventBusProxyMissingTypeTest` | Missing proxy type information, interface order and preservation of the original failure |
+| `EventBusClassLoaderTest` | Missing owners, synthetic classes and interfaces changed after compilation |
+| `EventBusClassLoaderRetentionTest` | Collection of subscriber and event class loaders |
+| `EventBusCompatibilityTest` | Runtime dependency changes, including new thread modes, incompatible subscriber methods and missing ASM |
+| `EventBusRegistryStorageTest` | Registration and route compaction, table replacement and consistency after failed copies |
+| `EventBusRegistryConcurrencyTest` | Atomic publication of counts, registrations, routes and sticky snapshots |
+
+### Posting, filtering and sticky storage
+
+| Class | Scope |
+| --- | --- |
+| `EventBusRoutingTest` | Sequential delivery, channel selection, payload identity, type matching, broadcast and failure isolation |
+| `EventBusLookupCacheTest` | Warm and cold lookups, invalidation, event-ID retention and concurrent posts |
+| `EventBusDispatchConcurrencyTest` | Concurrent delivery, reentrancy, filtering and deadlock regressions |
+| `EventBusStickyTest` | Live delivery, retained identities, removal by identity or type, clearing and querying channels |
+| `EventBusStickyStorageTest` | Retention across compaction, release of peak capacity and snapshot invalidation on allocation failure |
+| `EventBusAsyncDispatchTest` | Public asynchronous delivery, filtering before execution, sticky callbacks and unregistration |
+| `EventBusSubmissionRollbackTest` | Executor rejection, nested and overlapping submissions, reentrant and concurrent equality checks |
+| `EventBusDispatchTest` | Direct dispatch, throwable identity, late execution and completion races |
+| `EventBusFilteringTest` | Interval expiry, consecutive duplicates and reentrant equality |
+| `EventBusDiagnosticsTest` | Formatting and logging failures during error reporting |
+| `EventBusInterruptStatusTest` | Interrupt restoration, exception wrappers and sticky replay |
+| `EventBusDebugLoggingTest` | Debug logging through registration, delivery, suppression and removal |
+| `EventBusReservationTest` | Commit and release, shared decisions, history retention and exhaustive overlapping submissions |
+| `EventBusSubIdentifierTest` | Synthetic interval boundaries, filter allocation, type eligibility and registration identity |
 
 ## Organization and assertions
 
 - Name tests `operation_whenCondition_expectedResult`. Keep test and lifecycle
-  methods package-private; subscriber fixture methods stay public because discovery
-  depends on their visibility. Class-loader fixtures also retain public classes and
-  constructors.
-- Group source by API operation or behavior, keeping related overloads together.
-  Put ordinary cases before boundaries and failures, fixtures after tests, and helpers/providers last.
-  Source order is for readers: tests must not depend on execution order or `@Order`.
-- Keep subscriber fixtures local to their owning class. Use a fresh bus for each
-  test; clean up default-singleton registrations in `finally`.
-- Use parameterized tests for equivalent cases that differ only in data, such as
-  null/empty IDs or lambda/annotated subscriber forms. Use named enum/method sources
-  for overload and callback matrices so every reported case identifies its variant. Preserve distinct regression
-  interleavings and distinct overloads instead of merging their assertions away.
-- Assert complete delivered values, identity where contractual, and exact counts.
-  Sticky replay and subscriber-query ordering are unspecified; compare contents
-  without imposing an order. Do not infer cross-subscriber callback ordering from
-  the current registry implementation.
-- Direct `Subscriber.on(null)` and `EventBus.post(null)` have different contracts:
-  the direct callback may accept null, while the bus rejects null events.
+  methods package-private. Public subscriber methods, fixture constructors and
+  cross-package visibility can affect discovery.
+- Put ordinary cases before boundaries and failures, then fixtures and providers.
+  Use a fresh bus per test and clean up singleton registrations in `finally`.
+  Share fixture definitions when several tests need an identical handler shape.
+  Keep mutable recorders specific to an invocation.
+- Parameterize equivalent cases that differ only in data. Name interface orders,
+  overloads and callback variants so a failure identifies its inputs. Keep
+  multi-step transitions and races together when later observations depend on
+  earlier state.
+- Assert complete delivered values, identity where contractual and exact counts.
+  Sticky replay and subscriber queries do not specify ordering. Avoid relying on
+  cross-subscriber callback order.
+- Direct `Subscriber.on(null)` may accept null. The bus rejects null events.
+- Before removing a duplicate, compare inputs, execution path, observable behavior
+  and failure conditions. A shared fixture alone does not imply equivalent coverage.
 
 ## Threading and lifecycle
 
 Use queued executors to inspect accepted work before running callbacks. Reserve
-real workers for threading, shutdown, and concurrency contracts. Worker failures
-must reach the JUnit thread; waits and joins must be bounded. A subscriber callback
-can swallow assertion failures through EventBus's exception handling, so record
-observations and assert them on the test thread.
+real workers for threading, shutdown and concurrency contracts. Record observations
+in handlers and assert them on the JUnit thread because the bus can catch callback
+failures. Keep waits and joins bounded.
 
-Use `TestBase.runConcurrently` for start-barrier races, `awaitBlocked` to coordinate
-monitor interleavings, and `shutdownAndAwaitTermination` for test-owned executors. Interval expiry checks
-wait only for a minimum interval; exact boundaries use synthetic timestamps.
-GC regression tests use a bounded collection wait and require a JVM permitting
-explicit GC.
+Use `TestBase.runConcurrently` for start-barrier races, `awaitBlocked` for monitor
+interleavings and `shutdownAndAwaitTermination` for test-owned executors. Interval
+expiry checks wait only for a minimum interval. Exact boundaries use synthetic
+timestamps. Collection tests require a JVM permitting explicit GC.
 
 Tests that change the EventBus logger share the `eventbus-logger` resource lock
-and restore its configuration. Executor-service lifecycle tests live in
-`EventBusExecutorContractTest` and share the `eventbus-shutdown-hooks` lock.
-Shutdown checks invoke the hook body while executors are strongly reachable and
-verify failure isolation and interrupt preservation. Hook-count assertions explicitly
-initialize the shared EventBus runtime before measuring per-factory additions, so
-they also work when selected alone in a fresh JVM. A separate, bounded child JVM
-initializes EventBus inside a real shutdown hook to check its fallback executor.
-The child initializes the common utility dependency before shutdown, inherits the
-JaCoCo agent when present, and explicitly dumps coverage after the hook assertions.
-This keeps shutdown coverage independent of GC timing and agent-hook ordering.
+and restore its configuration. Tests that inspect or change the shared shutdown
+registry use `eventbus-shutdown-hooks`. Initialize the shared runtime before
+measuring hook counts. Keep executors strongly reachable while invoking the hook
+body to check termination, failure isolation and interrupt preservation.
+
+A bounded child JVM initializes EventBus inside a real shutdown hook to exercise
+the fallback executor. It initializes the common utility dependency before
+shutdown, inherits the JaCoCo agent when present and explicitly dumps coverage
+after the assertions. The security manager tests use isolated JDK 21 child
+processes. They skip on JDK 25 if a sibling JDK 21 is unavailable.
 
 ## Coverage
 
-Run `mvn clean test jacoco:report` and open `target/site/jacoco/index.html`.
-On 2026-12-12, JDK 21 and JDK 25 each passed all 379 test invocations with
-abacus-common 8.3.6 and JaCoCo 0.8.15. A JDK 21 child JVM verifies that a
-new worker retains its creator's permission restrictions under a security
-manager while starting with the system class loader and no inherited request data.
+The clean runs on 2026-12-24 used JDK 25, Java release 21, abacus-common 8.3.6
+and JaCoCo 0.8.15. Both runs recorded the same instruction and branch counts
+on every executable source line. See the [cleanup record](TEST_CLEANUP_PLAN.md)
+for the invocation counts, case migrations and historical baseline.
 
-| Measure | JDK 21 | JDK 25 |
-| --- | --- | --- |
-| Lines | 733 / 755 (97.1%) | 735 / 755 (97.4%) |
-| Instructions | 3,743 / 3,835 (97.6%) | 3,749 / 3,835 (97.8%) |
-| Branches | 540 / 577 (93.6%) | 541 / 577 (93.8%) |
-| Methods | 112 / 113 (99.1%) | 112 / 113 (99.1%) |
-| Classes | 13 / 13 (100%) | 13 / 13 (100%) |
+| Measure | Before | After | Coverage |
+| --- | ---: | ---: | ---: |
+| Lines | 1,754 / 1,760 | 1,754 / 1,760 | 99.7% |
+| Instructions | 8,619 / 8,644 | 8,619 / 8,644 | 99.7% |
+| Branches | 1,451 / 1,492 | 1,451 / 1,492 | 97.3% |
+| Methods | 219 / 220 | 219 / 220 | 99.5% |
+| Classes | 28 / 28 | 28 / 28 | 100% |
 
-The uncovered lines are in thread-group fallback paths, checks for unsupported
-thread modes, and reflective method and type resolution. The JDK 21 report
-also missed two lines in the shutdown hook's termination wait. The one unexecuted
-method is the empty task of a virtual thread created solely to identify its
-thread group. The bus never starts that thread.
-
-## Consolidation guide
-
-| Former overlap | Retained coverage |
-| --- | --- |
-| Attribute-by-attribute reflection checks in `SubscribeTest` | One defaults case and one configured-values case, plus retention and target checks |
-| Interface-shape and direct-callback checks in `SubscriberTest` | One generic-interface contract and parameterized lambda, method-reference, and anonymous-class invocation |
-| Deduplication repeated in `SubscribeTest` and `EventBusTest` | Exact A/A/B/B/A delivery sequence in `EventBusFilteringTest` |
-| Basic sticky replay repeated in annotation and sticky tests | Exactly-once replay plus fluent return in `EventBusStickyTest`; registration-first delivery remains separate |
-| Lambda event-ID validation in three classes | Missing/null/empty IDs and successful named registration in `EventBusRegistrationTest` |
-| Async thread checks across four classes | Annotated/lambda default workers, custom executor selection, inline execution, and mode overrides in `EventBusExecutorContractTest` |
-| Null type validation spanning subscriber and sticky APIs | Empty/populated cases in each query owner's class |
-| Repeated registration bodies | Named cases for all four annotated overloads and six callback-form/mode combinations |
-| Separate successful removal and idempotency tests | Annotated/lambda cases assert delivery stops, both removals return the bus, and both registry views are empty |
-| Annotated/lambda broadcast and failure-isolation bodies | One parameterized contract per behavior, preserving both subscriber forms |
-| Overlapping sticky removals | Multi-event, wrong-ID, repeated-removal, cross-channel, and cross-type assertions in their retained owner |
-| Query snapshot/empty checks | All, unqualified, and named subscriber queries; both sticky-query overloads also verify snapshot independence |
-| Reservation cases embedded in asynchronous API tests | Dedicated EventBusReservationTest; all nine internal regression methods preserved |
-| Custom cross-post workers and duplicate monitor waits | Shared bounded TestBase helpers with failure propagation |
-
-When removing another duplicate, identify the retained scenario and preserve every
-unique assertion or parameter case. Shared setup alone does not make tests duplicates.
+All six uncovered lines are in `EventBus.java`. Two handle an unexpected failure
+to look up a public method already found in the class hierarchy. Four are
+fallbacks in generic type and wildcard resolution. The only unexecuted method
+is the empty task of a virtual thread created to identify its thread group.
+The bus never starts that thread.

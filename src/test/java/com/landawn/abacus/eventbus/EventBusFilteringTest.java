@@ -5,9 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertEquals;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
@@ -17,27 +15,69 @@ import org.junit.jupiter.params.provider.ValueSource;
 import com.landawn.abacus.TestBase;
 import com.landawn.abacus.util.ThreadMode;
 
+/** Posting intervals and equality checks, including reentry during deduplication. */
 @Tag("unit")
 public class EventBusFilteringTest extends TestBase {
 
-    private EventBus eventBus;
+    @ParameterizedTest(name = "negativeInterval={0}")
+    @ValueSource(booleans = { false, true })
+    void post_whenIntervalIsNonPositive_deliversEveryEvent(boolean negativeInterval) {
+        EventBus eventBus = EventBus.create();
+        List<String> received = new ArrayList<>();
+        Object subscriber = negativeInterval ? new NegativeIntervalSubscriber(received) : new ZeroIntervalSubscriber(received);
+        eventBus.register(subscriber);
 
-    @BeforeEach
-    void setUp() {
-        eventBus = EventBus.create();
+        eventBus.post("same").post("same").post("same");
+
+        assertEquals(List.of("same", "same", "same"), received);
+    }
+
+    @Test
+    void post_whenMinimumIntervalExpires_deliversNextEvent() throws InterruptedException {
+        EventBus eventBus = EventBus.create();
+        List<String> received = new ArrayList<>();
+        Object subscriber = new Object() {
+            @Subscribe(intervalMillis = 20)
+            public void onEvent(String event) {
+                received.add(event);
+            }
+        };
+        eventBus.register(subscriber);
+
+        eventBus.post("first");
+        TimeUnit.MILLISECONDS.sleep(30);
+        eventBus.post("after interval");
+
+        assertEquals(List.of("first", "after interval"), received);
+    }
+
+    @Test
+    void post_whenIntervalIsMaximal_deliversFirstEventAndSuppressesNext() {
+        EventBus eventBus = EventBus.create();
+        List<String> received = new ArrayList<>();
+        eventBus.register(new Object() {
+            @Subscribe(intervalMillis = Long.MAX_VALUE)
+            public void onEvent(String event) {
+                received.add(event);
+            }
+        });
+
+        eventBus.post("first");
+        eventBus.post("second");
+
+        assertEquals(List.of("first"), received);
     }
 
     @Test
     void post_whenConsecutiveEventsAreEqual_suppressesOnlyConsecutiveDuplicates() {
+        EventBus eventBus = EventBus.create();
         List<String> receivedEvents = new ArrayList<>();
-
         Object subscriber = new Object() {
             @Subscribe(deduplicate = true)
             public void onEvent(String event) {
                 receivedEvents.add(event);
             }
         };
-
         eventBus.register(subscriber);
 
         eventBus.post("Event A");
@@ -49,55 +89,9 @@ public class EventBusFilteringTest extends TestBase {
         assertEquals(List.of("Event A", "Event B", "Event A"), receivedEvents);
     }
 
-    @Test
-    void post_whenMinimumIntervalExpires_deliversNextEvent() throws InterruptedException {
-        List<String> received = new ArrayList<>();
-        Object subscriber = new Object() {
-            @Subscribe(intervalMillis = 20)
-            public void onEvent(String event) {
-                received.add(event);
-            }
-        };
-        eventBus.register(subscriber);
-        eventBus.post("first");
-        TimeUnit.MILLISECONDS.sleep(30);
-        eventBus.post("after interval");
-        assertEquals(List.of("first", "after interval"), received);
-    }
-
-    @Test
-    void post_whenIntervalIsMaximal_deliversFirstEventAndSuppressesNext() {
-        AtomicInteger eventCount = new AtomicInteger();
-
-        class TestClass {
-            @Subscribe(intervalMillis = Long.MAX_VALUE)
-            public void onEvent(String event) {
-                eventCount.incrementAndGet();
-            }
-        }
-
-        eventBus.register(new TestClass());
-        eventBus.post("first");
-        eventBus.post("second");
-
-        assertEquals(1, eventCount.get());
-    }
-
-    @ParameterizedTest
-    @ValueSource(booleans = { false, true })
-    void post_whenIntervalIsNonPositive_deliversEveryEvent(boolean negativeInterval) {
-        List<String> received = new ArrayList<>();
-        Object subscriber = negativeInterval ? new NegativeIntervalSubscriber(received) : new ZeroIntervalSubscriber(received);
-        eventBus.register(subscriber);
-
-        eventBus.post("same").post("same").post("same");
-
-        assertEquals(List.of("same", "same", "same"), received);
-    }
-
     @ParameterizedTest
     @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
-    void post_whenAcceptedEventEqualityThrows_keepsDeliveringLaterEvents(ThreadMode mode) {
+    void post_whenIncomingEventEqualityThrows_keepsDeliveringLaterEvents(ThreadMode mode) {
         EventBus bus = EventBus.create("inline", Runnable::run);
         List<String> received = new ArrayList<>();
         bus.register(new Object() {
@@ -115,6 +109,31 @@ public class EventBusFilteringTest extends TestBase {
         assertEquals(List.of("alice", "bob"), received);
     }
 
+    @ParameterizedTest
+    @EnumSource(value = ThreadMode.class, names = { "DEFAULT", "THREAD_POOL_EXECUTOR" })
+    void post_whenEqualityRepostsChangedPreviousInstance_rechecksForDuplicates(ThreadMode mode) {
+        EventBus bus = EventBus.create("reentrant", Runnable::run);
+        List<Integer> received = new ArrayList<>();
+        bus.register(new Object() {
+            @Subscribe(deduplicate = true)
+            public void on(MutableEvent event) {
+                received.add(event.value);
+            }
+        }, mode);
+        MutableEvent first = new MutableEvent(1);
+        MutableEvent incoming = new MutableEvent(2);
+        incoming.onCompare = () -> {
+            // Restore the original reference with a different value while equals() runs outside the lock.
+            bus.post(new MutableEvent(3));
+            first.value = 2;
+            bus.post(first);
+        };
+
+        bus.post(first).post(incoming);
+
+        assertEquals(List.of(1, 3, 2), received);
+    }
+
     private static final class NullableName {
         final String name;
 
@@ -130,6 +149,31 @@ public class EventBusFilteringTest extends TestBase {
         @Override
         public int hashCode() {
             return 0;
+        }
+    }
+
+    private static final class MutableEvent {
+        int value;
+        Runnable onCompare;
+
+        MutableEvent(int value) {
+            this.value = value;
+        }
+
+        @Override
+        public boolean equals(Object other) {
+            boolean equal = other instanceof MutableEvent event && value == event.value;
+            Runnable action = onCompare;
+            if (action != null) {
+                onCompare = null;
+                action.run();
+            }
+            return equal;
+        }
+
+        @Override
+        public int hashCode() {
+            return value;
         }
     }
 

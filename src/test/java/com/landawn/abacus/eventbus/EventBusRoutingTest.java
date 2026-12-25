@@ -13,25 +13,24 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
-import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Tag;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
-import org.junit.jupiter.params.provider.NullAndEmptySource;
 
 import com.landawn.abacus.TestBase;
+import com.landawn.abacus.eventbus.EventTypeFixtures.BaseEvent;
+import com.landawn.abacus.eventbus.EventTypeFixtures.HierarchySubscriber;
+import com.landawn.abacus.eventbus.EventTypeFixtures.MultiMethodSubscriber;
+import com.landawn.abacus.eventbus.EventTypeFixtures.SubEvent;
+import com.landawn.abacus.eventbus.EventTypeFixtures.SubSubEvent;
+import com.landawn.abacus.eventbus.StringSubscriberFixtures.StringSubscriber;
 
 @Tag("unit")
 public class EventBusRoutingTest extends TestBase {
 
-    private EventBus eventBus;
-
-    @BeforeEach
-    void setUp() {
-        eventBus = EventBus.create();
-    }
+    private final EventBus eventBus = EventBus.create();
 
     @Test
     void post_whenEventsAreSequential_preservesDeliveryAndReturnsBus() {
@@ -44,6 +43,20 @@ public class EventBusRoutingTest extends TestBase {
 
         assertEquals(List.of("first", "second", "third"), subscriber.receivedEvents);
     }
+
+    @Test
+    void post_whenNoSubscriberMatches_returnsBus() {
+        assertSame(eventBus, eventBus.post("orphan"));
+        assertSame(eventBus, eventBus.post("unknown", "orphan"));
+    }
+
+    @Test
+    void post_whenEventIsNull_rejectsEveryOverload() {
+        assertThrows(IllegalArgumentException.class, () -> eventBus.post((Object) null));
+        assertThrows(IllegalArgumentException.class, () -> eventBus.post("id", null));
+    }
+
+    // Channel selection and payload identity
 
     @Test
     void post_whenExplicitIdMatches_deliversOnlyToMatchingChannel() {
@@ -88,16 +101,6 @@ public class EventBusRoutingTest extends TestBase {
         assertEquals(List.of("matching"), received);
     }
 
-    @ParameterizedTest
-    @NullAndEmptySource
-    void post_whenIdIsNullOrEmpty_usesUnqualifiedChannel(String eventId) {
-        StringSubscriber subscriber = new StringSubscriber();
-        eventBus.register(subscriber);
-
-        assertSame(eventBus, eventBus.post(eventId, "message"));
-        assertEquals(List.of("message"), subscriber.receivedEvents);
-    }
-
     @Test
     void post_whenTypedLambdasUseDifferentIds_routesEachPayload() {
         AtomicReference<Integer> intReceived = new AtomicReference<>();
@@ -128,6 +131,8 @@ public class EventBusRoutingTest extends TestBase {
 
         assertSame(payload, received.get());
     }
+
+    // Handler selection by runtime type
 
     @Test
     void post_whenEventIsSubtype_deliversToCompatibleHandlers() {
@@ -206,6 +211,8 @@ public class EventBusRoutingTest extends TestBase {
         assertEquals(List.of(45.67), subscriber.doubles);
     }
 
+    // Delivery to multiple subscribers
+
     @ParameterizedTest(name = "subscriber={0}")
     @EnumSource(SubscriberKind.class)
     void post_whenSubscribersShareChannel_deliversToEachInstance(SubscriberKind kind) {
@@ -235,18 +242,6 @@ public class EventBusRoutingTest extends TestBase {
         assertEquals(List.of("first", "second"), received);
     }
 
-    @Test
-    void post_whenEventIsNull_rejectsEveryOverload() {
-        assertThrows(IllegalArgumentException.class, () -> eventBus.post((Object) null));
-        assertThrows(IllegalArgumentException.class, () -> eventBus.post("id", null));
-    }
-
-    @Test
-    void post_whenNoSubscriberMatches_returnsBus() {
-        assertSame(eventBus, eventBus.post("orphan"));
-        assertSame(eventBus, eventBus.post("unknown", "orphan"));
-    }
-
     private record CustomEvent(String value) {
     }
 
@@ -272,87 +267,7 @@ public class EventBusRoutingTest extends TestBase {
         }
     }
 
-    public static class StringSubscriber {
-        final List<String> receivedEvents = new ArrayList<>();
-
-        @Subscribe
-        public void onEvent(String event) {
-            receivedEvents.add(event);
-        }
-    }
-
-    public static class MultiMethodSubscriber {
-        final List<String> strings = new ArrayList<>();
-        final List<Integer> integers = new ArrayList<>();
-        final List<Double> doubles = new ArrayList<>();
-
-        @Subscribe
-        public void onString(String event) {
-            strings.add(event);
-        }
-
-        @Subscribe
-        public void onInteger(Integer event) {
-            integers.add(event);
-        }
-
-        @Subscribe
-        public void onDouble(Double event) {
-            doubles.add(event);
-        }
-    }
-
-    public static class BaseEvent {
-    }
-
-    public static class SubEvent extends BaseEvent {
-    }
-
-    public static class SubSubEvent extends SubEvent {
-    }
-
-    public static class HierarchySubscriber {
-        final List<BaseEvent> baseEvents = new ArrayList<>();
-        final List<SubEvent> subEvents = new ArrayList<>();
-        final List<SubSubEvent> subSubEvents = new ArrayList<>();
-
-        @Subscribe
-        public void onBaseEvent(BaseEvent event) {
-            baseEvents.add(event);
-        }
-
-        @Subscribe
-        public void onSubEvent(SubEvent event) {
-            subEvents.add(event);
-        }
-
-        @Subscribe
-        public void onSubSubEvent(SubSubEvent event) {
-            subSubEvents.add(event);
-        }
-    }
-
     private static Stream<Object> payloads() {
         return Stream.of(new CustomEvent("value"), List.of(new CustomEvent("first"), new CustomEvent("second")));
-    }
-
-    @Test
-    void register_whenSameInstanceMovesBetweenNoEventIdAndEventId_routesOnlyToCurrentRegistration() {
-        EventBus bus = EventBus.create();
-        List<String> received = new ArrayList<>();
-        Subscriber<String> subscriber = new Subscriber<>() {
-            @Override
-            public void on(final String event) {
-                received.add(event);
-            }
-        };
-
-        bus.register(subscriber).post("a");
-        bus.register(subscriber, "id").post("b").post("id", "c");
-        bus.register(subscriber).register(subscriber).post("d").post("id", "e");
-        bus.unregister(subscriber).post("f").post("id", "g");
-
-        assertEquals(List.of("a", "c", "d"), received);
-        assertEquals(0, bus.countOfSubscribers());
     }
 }

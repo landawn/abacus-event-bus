@@ -1704,6 +1704,12 @@ public final class EventBus {
             }
             final Type parameter = memberParameter(implementation, typeBindings);
             if (parameter.equals(bridgedType) || (!(bridgedType instanceof TypeVariable<?>) && parameter == erasure)) {
+                // A missing argument can make a concrete parent look like an exact match for its own
+                // erased bridge. The bridge body distinguishes a specialized override from a visibility
+                // bridge that really does forward to the parent.
+                if (typeBindings.degraded && erasure == erasedType && implementation.getParameterTypes()[0] == erasedType && implementations.size() > 1) {
+                    return resolveDegradedBridge(method, implementations, bindings.keySet(), implementation);
+                }
                 return implementation;
             }
         }
@@ -1716,11 +1722,7 @@ public final class EventBus {
                 if (param != erasedType && erasedType.isAssignableFrom(param)) {
                     if (uniqueNarrower != null && uniqueNarrower.getParameterTypes()[0] != param) {
                         // Reflection cannot tell the overloads apart without the lost argument, but the bridge names its target.
-                        try {
-                            return BridgeTarget.resolve(method, implementations, bindings.keySet());
-                        } catch (final IllegalArgumentException e) {
-                            return method; // The class file is unavailable. The caller reports the missing type.
-                        }
+                        return resolveDegradedBridge(method, implementations, bindings.keySet(), method);
                     }
                     if (uniqueNarrower == null) {
                         uniqueNarrower = implementation;
@@ -1732,6 +1734,15 @@ public final class EventBus {
             }
         }
         return method;
+    }
+
+    private static Method resolveDegradedBridge(final Method bridge, final List<Method> implementations, final Set<Class<?>> hierarchy, final Method fallback) {
+        try {
+            return BridgeTarget.resolve(bridge, implementations, hierarchy);
+        } catch (final IllegalArgumentException | NoClassDefFoundError ignored) {
+            // If the class file or ASM is unavailable, let the caller check the remaining type information.
+            return fallback;
+        }
     }
 
     private static boolean isGenericMember(final Method method, final TypeBindings bindings) {

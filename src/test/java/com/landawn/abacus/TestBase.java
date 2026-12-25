@@ -6,10 +6,14 @@ import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 import java.lang.ref.WeakReference;
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
+import java.util.IdentityHashMap;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -102,17 +106,22 @@ public abstract class TestBase {
         assertTrue(executor.awaitTermination(5, TimeUnit.SECONDS), "Test executor did not terminate");
     }
 
+    protected static Field accessibleField(Class<?> owner, String name) throws NoSuchFieldException {
+        Field field = owner.getDeclaredField(name);
+        field.setAccessible(true);
+        return field;
+    }
+
     /** Swaps in an equal map whose entries cannot be copied, simulating a heap too full for a smaller table. */
     @SuppressWarnings("unchecked")
     protected static void replaceWithUncopyableMap(final Object owner, final String fieldName) throws ReflectiveOperationException {
-        final java.lang.reflect.Field field = owner.getClass().getDeclaredField(fieldName);
-        field.setAccessible(true);
-        final java.util.Map<Object, Object> current = (java.util.Map<Object, Object>) field.get(owner);
-        field.set(owner, new java.util.IdentityHashMap<>(current) {
+        final Field field = accessibleField(owner.getClass(), fieldName);
+        final Map<Object, Object> current = (Map<Object, Object>) field.get(owner);
+        field.set(owner, new IdentityHashMap<>(current) {
             private static final long serialVersionUID = 1L;
 
             @Override
-            public java.util.Set<java.util.Map.Entry<Object, Object>> entrySet() {
+            public Set<Map.Entry<Object, Object>> entrySet() {
                 throw new OutOfMemoryError("simulated");
             }
         });
